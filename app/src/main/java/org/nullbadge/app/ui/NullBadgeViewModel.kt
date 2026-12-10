@@ -67,9 +67,27 @@ class NullBadgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val _bannerMessage = MutableStateFlow<String?>(null)
     val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
 
+    private val _pendingFreeSpaceClip = MutableStateFlow<SavedClip?>(null)
+    val pendingFreeSpaceClip: StateFlow<SavedClip?> = _pendingFreeSpaceClip.asStateFlow()
+
+    @Volatile
+    private var uploadRequestActive = false
+
+    internal var pendingBleAction: (() -> Unit)? = null
+
+    internal fun consumePendingBleAction(): (() -> Unit)? {
+        val action = pendingBleAction
+        pendingBleAction = null
+        return action
+    }
+
     init {
         viewModelScope.launch {
-            _savedClips.value = repo.loadAll()
+            runCatching { repo.loadAll() }
+                .onSuccess { _savedClips.value = it }
+                .onFailure { err ->
+                    _bannerMessage.value = err.message ?: "Failed to load local clip library"
+                }
         }
     }
 
@@ -190,12 +208,16 @@ class NullBadgeViewModel(application: Application) : AndroidViewModel(applicatio
         slideFramings: List<org.nullbadge.app.media.SlideFraming> = emptyList(),
         uploadImmediately: Boolean = false
     ) {
+        if (_encodeFraction.value != null) {
+            _bannerMessage.value = "An encode is already in progress"
+            return
+        }
         if (mode is CreatorSheetMode.VideoOrImage && mode.isVideo) {
             updateEncodeDefaults(config)
         }
 
+        _encodeFraction.value = 0.02f
         viewModelScope.launch {
-            _encodeFraction.value = 0.02f
             runCatching {
                 val app = getApplication<Application>()
                 val encoded = when (mode) {
@@ -249,7 +271,8 @@ class NullBadgeViewModel(application: Application) : AndroidViewModel(applicatio
                     val freeKb = (phase.value as? ConnectionPhase.Connected)?.hardwareInfo?.freeMemKb
                     val needKb = org.nullbadge.app.media.AviSizeEstimator.roundUpToFlashClusterKb(saved.sizeBytes)
                     if (freeKb != null && needKb > freeKb) {
-                        _bannerMessage.value = "Saved ${saved.remoteName} (~$needKb KB) — not enough badge space ($freeKb KB free)"
+                        _pendingFreeSpaceClip.value = saved
+                        _bannerMessage.value = "Saved ${saved.remoteName} (~$needKb KB) — free space on badge ($freeKb KB free)"
                     } else {
                         uploadClip(saved)
                     }
@@ -273,8 +296,12 @@ class NullBadgeViewModel(application: Application) : AndroidViewModel(applicatio
         config: EncodeConfig,
         uploadImmediately: Boolean
     ) {
+        if (_encodeFraction.value != null) {
+            _bannerMessage.value = "An encode is already in progress"
+            return
+        }
+        _encodeFraction.value = 0.05f
         viewModelScope.launch {
-            _encodeFraction.value = 0.05f
             runCatching {
                 val encoded = MediaConverter.convertScrollingText(
                     text = text,
@@ -299,7 +326,8 @@ class NullBadgeViewModel(application: Application) : AndroidViewModel(applicatio
                     val freeKb = (phase.value as? ConnectionPhase.Connected)?.hardwareInfo?.freeMemKb
                     val needKb = org.nullbadge.app.media.AviSizeEstimator.roundUpToFlashClusterKb(saved.sizeBytes)
                     if (freeKb != null && needKb > freeKb) {
-                        _bannerMessage.value = "Saved ${saved.remoteName} (~$needKb KB) — not enough badge space ($freeKb KB free)"
+                        _pendingFreeSpaceClip.value = saved
+                        _bannerMessage.value = "Saved ${saved.remoteName} (~$needKb KB) — free space on badge ($freeKb KB free)"
                     } else {
                         uploadClip(saved)
                     }
@@ -314,35 +342,53 @@ class NullBadgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun uploadClip(clip: SavedClip) {
+        val current = phase.value as? ConnectionPhase.Connected
+        if (current == null) {
+            _bannerMessage.value = "Connect badge first (press button to enter pairing mode)"
+            return
+        }
+        if (uploadRequestActive || uploadProgress.value != null) {
+            _bannerMessage.value = "Another upload is already in progress"
+            return
+        }
+        val freeKb = current.hardwareInfo?.freeMemKb
+        val needKb = org.nullbadge.app.media.AviSizeEstimator.roundUpToFlashClusterKb(clip.sizeBytes)
+        if (freeKb != null && needKb > freeKb) {
+            _pendingFreeSpaceClip.value = clip
+            _bannerMessage.value = "Not enough badge memory ($freeKb KB free, need ~$needKb KB)"
+            return
+        }
+        uploadRequestActive = true
         viewModelScope.launch {
-            val current = phase.value as? ConnectionPhase.Connected
-            if (current == null) {
-                _bannerMessage.value = "Connect badge first (press button to enter pairing mode)"
-                return@launch
-            }
-            if (uploadProgress.value != null) {
-                _bannerMessage.value = "Another upload is already in progress"
-                return@launch
-            }
-            val freeKb = current.hardwareInfo?.freeMemKb
-            val needKb = org.nullbadge.app.media.AviSizeEstimator.roundUpToFlashClusterKb(clip.sizeBytes)
-            if (freeKb != null && needKb > freeKb) {
-                _bannerMessage.value = "Not enough badge memory ($freeKb KB free, need ~$needKb KB)"
-                return@launch
-            }
-            runCatching {
-                val bytes = repo.readAviBytes(clip)
-                ble.uploadAvi(bytes, clip.remoteName).getOrThrow()
-            }.onSuccess {
-                _bannerMessage.value = "Now playing ${clip.remoteName} on badge"
-            }.onFailure { err ->
-                _bannerMessage.value = if (err is UploadCanceledException) {
-                    "Upload canceled"
-                } else {
-                    "Upload failed: ${err.message}"
+            try {
+                runCatching {
+                    val bytes = repo.readAviBytes(clip)
+                    require(bytes.isNotEmpty()) { "Saved clip AVI file is missing or empty" }
+                    val actualNeedKb = org.nullbadge.app.media.AviSizeEstimator.roundUpToFlashClusterKb(bytes.size)
+                    val latestFreeKb = (phase.value as? ConnectionPhase.Connected)?.hardwareInfo?.freeMemKb
+                    if (latestFreeKb != null && actualNeedKb > latestFreeKb) {
+                        _pendingFreeSpaceClip.value = clip
+                        error("Not enough badge memory ($latestFreeKb KB free, need ~$actualNeedKb KB)")
+                    }
+                    ble.uploadAvi(bytes, clip.remoteName).getOrThrow()
+                }.onSuccess {
+                    _pendingFreeSpaceClip.value = null
+                    _bannerMessage.value = "Now playing ${clip.remoteName} on badge"
+                }.onFailure { err ->
+                    _bannerMessage.value = if (err is UploadCanceledException) {
+                        "Upload canceled"
+                    } else {
+                        "Upload failed: ${err.message}"
+                    }
                 }
+            } finally {
+                uploadRequestActive = false
             }
         }
+    }
+
+    fun dismissPendingFreeSpace() {
+        _pendingFreeSpaceClip.value = null
     }
 
     suspend fun deleteBadgeFilesForFreeSpace(filesToDelete: List<BadgeFile>): Result<ConnectionPhase.Connected> =
@@ -354,13 +400,21 @@ class NullBadgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun renameLocalClip(clip: SavedClip, newRemoteName: String) {
         viewModelScope.launch {
-            _savedClips.value = repo.renameClip(clip.id, newRemoteName)
+            runCatching { repo.renameClip(clip.id, newRemoteName) }
+                .onSuccess { _savedClips.value = it }
+                .onFailure { err ->
+                    _bannerMessage.value = "Rename failed: ${err.message}"
+                }
         }
     }
 
     fun deleteLocalClip(clip: SavedClip) {
         viewModelScope.launch {
-            _savedClips.value = repo.deleteClip(clip.id)
+            runCatching { repo.deleteClip(clip.id) }
+                .onSuccess { _savedClips.value = it }
+                .onFailure { err ->
+                    _bannerMessage.value = "Delete failed: ${err.message}"
+                }
         }
     }
 
@@ -379,6 +433,7 @@ class NullBadgeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        pendingBleAction = null
         ble.stopScan()
         ble.disconnect()
         super.onCleared()

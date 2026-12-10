@@ -143,13 +143,85 @@ internal fun computeSlideshowCadence(secondsPerSlide: Float, slideCount: Int = 2
     )
 }
 
+internal data class VideoEncodeTimeline(
+    val outputFps: Int,
+    val frameCount: Int,
+    val stepUs: Long,
+    val encodedDurationMs: Int
+)
+
+internal fun computeVideoEncodeTimeline(
+    durationMs: Long,
+    requestedFps: Int,
+    maxFrames: Int = 720
+): VideoEncodeTimeline {
+    val safeDurMs = durationMs.coerceAtLeast(250L)
+    val safeReqFps = requestedFps.coerceIn(1, 60)
+    val rawFrames = max(1, ((safeDurMs / 1000.0) * safeReqFps).roundToInt())
+    if (rawFrames <= maxFrames) {
+        val frameCount = max(1, rawFrames)
+        return VideoEncodeTimeline(
+            outputFps = safeReqFps,
+            frameCount = frameCount,
+            stepUs = (safeDurMs * 1000L) / frameCount,
+            encodedDurationMs = ((frameCount * 1000L) / safeReqFps).toInt().coerceAtLeast(250)
+        )
+    }
+    // Lower output FPS cleanly when long trims exceed 720 frames so playback speed and A/V sync stay 1:1
+    val reducedFps = max(1, ((maxFrames.toLong() * 1000L) / safeDurMs).toInt()).coerceAtMost(safeReqFps)
+    val cappedFrames = max(1, ((safeDurMs / 1000.0) * reducedFps).roundToInt()).coerceAtMost(maxFrames)
+    return VideoEncodeTimeline(
+        outputFps = reducedFps,
+        frameCount = cappedFrames,
+        stepUs = (safeDurMs * 1000L) / cappedFrames,
+        encodedDurationMs = ((cappedFrames * 1000L) / reducedFps).toInt().coerceAtLeast(250)
+    )
+}
+
+internal data class MarqueeTimeline(
+    val totalTravelPx: Float,
+    val totalFrames: Int,
+    val actualStepPx: Float,
+    val cycleDurationMs: Int
+)
+
+internal fun computeMarqueeTimeline(
+    textWidth: Float,
+    viewWidth: Int,
+    speedPxPerFrame: Float,
+    fps: Int,
+    staticCentered: Boolean
+): MarqueeTimeline {
+    val safeFps = fps.coerceIn(1, 60)
+    if (staticCentered || speedPxPerFrame <= 0.1f) {
+        val frames = safeFps.coerceIn(2, 12)
+        return MarqueeTimeline(
+            totalTravelPx = 0f,
+            totalFrames = frames,
+            actualStepPx = 0f,
+            cycleDurationMs = ((frames * 1000L) / safeFps).toInt().coerceAtLeast(250)
+        )
+    }
+    val totalTravel = viewWidth + textWidth + 48f
+    val step = speedPxPerFrame.coerceIn(4f, 40f)
+    val frames = max(8, (totalTravel / step).roundToInt()).coerceAtMost(96)
+    val actualStep = totalTravel / frames
+    return MarqueeTimeline(
+        totalTravelPx = totalTravel,
+        totalFrames = frames,
+        actualStepPx = actualStep,
+        cycleDurationMs = ((frames * 1000L) / safeFps).toInt().coerceAtLeast(300)
+    )
+}
+
 data class RenderedPreview(
-    val frames: List<Bitmap>,
+    val frameJpegs: List<ByteArray>,
     val fps: Int,
     val quality: QualityTier,
     val aviSizeBytes: Int,
     val pcmAudioBytes: ByteArray = ByteArray(0)
 ) {
+    val frameCount: Int get() = frameJpegs.size
     val aviSizeKb: Int get() = (aviSizeBytes + 1023) / 1024
     val flashClusterKb: Int get() = AviSizeEstimator.roundUpToFlashClusterKb(aviSizeBytes)
     val hasAudio: Boolean get() = pcmAudioBytes.any { it != 0.toByte() }
@@ -182,24 +254,32 @@ object MediaConverter {
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(context, uri)
-            val durationMs = retriever.extractMetadata(
+            val rawDurationMs = retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_DURATION
             )?.toLongOrNull()?.coerceAtLeast(500L) ?: 5000L
-            val vw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 368
-            val vh = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 368
+            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 368
+            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 368
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val vw = if (rot == 90 || rot == 270) rawH else rawW
+            val vh = if (rot == 90 || rot == 270) rawW else rawH
 
             val thumbs = ArrayList<Bitmap>(thumbCount)
             for (i in 0 until thumbCount) {
-                val us = ((durationMs * 1000L) * i) / thumbCount.coerceAtLeast(1)
-                val raw = retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    ?: retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST)
+                val us = ((rawDurationMs * 1000L) * i) / thumbCount.coerceAtLeast(1)
+                val raw = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 180, 180)
+                        ?: retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, 180, 180)
+                } else {
+                    retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST)
+                }
                 if (raw != null) {
                     val scaled = Bitmap.createScaledBitmap(raw, 120, 120, true)
                     if (scaled !== raw) raw.recycle()
                     thumbs += scaled
                 }
             }
-            VideoPreviewData(durationMs = durationMs, thumbnails = thumbs, videoWidth = vw, videoHeight = vh)
+            VideoPreviewData(durationMs = rawDurationMs, thumbnails = thumbs, videoWidth = vw, videoHeight = vh)
         } finally {
             runCatching { retriever.release() }
         }
@@ -212,27 +292,29 @@ object MediaConverter {
         } ?: false
     }.getOrDefault(false)
 
+    private fun decodeSizedStillBitmap(context: Context, uri: Uri, maxTargetDim: Int = 736): Bitmap {
+        val source = ImageDecoder.createSource(context.contentResolver, uri)
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val maxDim = max(info.size.width, info.size.height)
+            if (maxDim > maxTargetDim) {
+                val scale = maxTargetDim.toFloat() / maxDim.toFloat()
+                decoder.setTargetSize(
+                    (info.size.width * scale).roundToInt().coerceAtLeast(1),
+                    (info.size.height * scale).roundToInt().coerceAtLeast(1)
+                )
+            }
+        }
+    }
+
     suspend fun loadStillPreview(context: Context, uri: Uri): Bitmap? = withContext(Dispatchers.IO) {
         runCatching {
-            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            if (rawBytes != null && GifDecoder.isGif(rawBytes)) {
-                val frames = GifDecoder.decode(rawBytes)
-                val first = frames.firstOrNull()?.bitmap
-                frames.drop(1).forEach { it.bitmap.recycle() }
-                return@runCatching first
-            }
-            val source = ImageDecoder.createSource(context.contentResolver, uri)
-            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val maxDim = max(info.size.width, info.size.height)
-                if (maxDim > 736) {
-                    val scale = 736f / maxDim.toFloat()
-                    decoder.setTargetSize(
-                        (info.size.width * scale).roundToInt().coerceAtLeast(1),
-                        (info.size.height * scale).roundToInt().coerceAtLeast(1)
-                    )
+            if (isGifUri(context, uri)) {
+                return@runCatching context.contentResolver.openInputStream(uri)?.use { stream ->
+                    GifDecoder.decodeFirstFrame(stream, maxDim = 736)
                 }
             }
+            decodeSizedStillBitmap(context, uri, maxTargetDim = 736)
         }.getOrNull()
     }
 
@@ -244,6 +326,7 @@ object MediaConverter {
         endMs: Long
     ): SizeEstimate = withContext(Dispatchers.Default) {
         val durationMs = (endMs - startMs).coerceAtLeast(250L)
+        val timeline = computeVideoEncodeTimeline(durationMs, config.fps)
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(context, uri)
@@ -261,19 +344,21 @@ object MediaConverter {
             }
             val avgJpeg = if (samples.isNotEmpty()) samples.average().roundToInt() else AviSizeEstimator.baselineJpegBytes(config.quality, config.boostContrast)
             AviSizeEstimator.estimate(
-                durationMs = durationMs,
-                fps = config.fps,
+                durationMs = timeline.encodedDurationMs.toLong(),
+                fps = timeline.outputFps,
                 avgJpegBytes = avgJpeg,
                 includeSilentAudio = config.includeSilentAudio,
-                isSampled = samples.isNotEmpty()
+                isSampled = samples.isNotEmpty(),
+                exactFrameCount = timeline.frameCount
             )
         } catch (_: Throwable) {
             AviSizeEstimator.estimate(
-                durationMs = durationMs,
-                fps = config.fps,
+                durationMs = timeline.encodedDurationMs.toLong(),
+                fps = timeline.outputFps,
                 avgJpegBytes = AviSizeEstimator.baselineJpegBytes(config.quality, config.boostContrast),
                 includeSilentAudio = config.includeSilentAudio,
-                isSampled = false
+                isSampled = false,
+                exactFrameCount = timeline.frameCount
             )
         } finally {
             runCatching { retriever.release() }
@@ -286,45 +371,62 @@ object MediaConverter {
         config: EncodeConfig
     ): SizeEstimate = withContext(Dispatchers.Default) {
         runCatching {
-            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            if (rawBytes != null && GifDecoder.isGif(rawBytes)) {
-                val gifFrames = GifDecoder.decode(rawBytes)
+            if (isGifUri(context, uri)) {
+                val maxTargetDim = (max(config.width, config.height) * config.zoom.coerceIn(1f, 3f)).roundToInt().coerceAtMost(1472)
+                val gifFrames = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    GifDecoder.decodeStream(stream, maxDurationMs = config.maxDurationMs, maxDim = maxTargetDim)
+                }.orEmpty()
+                if (gifFrames.isEmpty()) error("GIF contains no frames")
                 val totalGifMs = gifFrames.sumOf { it.delayMs }.coerceAtLeast(250)
-                val cappedMs = min(totalGifMs, config.maxDurationMs).toLong()
-                val indices = listOf(0, gifFrames.size / 2, gifFrames.lastIndex).distinct().filter { it in gifFrames.indices }
-                val sizes = indices.map { idx ->
-                    val prepared = prepareBadgeFrame(gifFrames[idx].bitmap, config)
-                    val len = compressJpeg(prepared, config.quality.jpegQuality).size
-                    prepared.recycle()
-                    len
+                val cappedMs = min(totalGifMs, config.maxDurationMs)
+                val targetCount = max(2, ((cappedMs / 1000.0) * config.fps).roundToInt()).coerceAtMost(720)
+                val stepMs = 1000.0 / config.fps
+
+                val endTimes = IntArray(gifFrames.size)
+                var acc = 0
+                for (i in gifFrames.indices) {
+                    acc += gifFrames[i].delayMs
+                    endTimes[i] = acc
+                }
+
+                // Weight estimate along the exact same output timeline slots used by convertImageOrGif
+                val paddedSizeCache = HashMap<Int, Int>()
+                var totalPaddedVideoBytes = 0L
+                for (i in 0 until targetCount) {
+                    val sampleTime = (i * stepMs).roundToInt() % totalGifMs
+                    var srcIdx = endTimes.indexOfFirst { sampleTime < it }
+                    if (srcIdx < 0) srcIdx = gifFrames.lastIndex
+                    val paddedLen = paddedSizeCache.getOrPut(srcIdx) {
+                        val prepared = prepareBadgeFrame(gifFrames[srcIdx].bitmap, config)
+                        val len = compressJpeg(prepared, config.quality.jpegQuality).size
+                        prepared.recycle()
+                        AviSizeEstimator.paddedSize(len)
+                    }
+                    totalPaddedVideoBytes += paddedLen
                 }
                 gifFrames.forEach { it.bitmap.recycle() }
-                val avg = if (sizes.isNotEmpty()) sizes.average().roundToInt() else AviSizeEstimator.baselineJpegBytes(config.quality, config.boostContrast)
-                val count = max(2, ((cappedMs / 1000.0) * config.fps).roundToInt()).coerceAtMost(720)
-                return@withContext AviSizeEstimator.estimate(
-                    durationMs = cappedMs,
+                return@withContext AviSizeEstimator.estimateFromPaddedVideoTotal(
+                    totalPaddedVideoBytes = totalPaddedVideoBytes,
+                    frameCount = targetCount,
                     fps = config.fps,
-                    avgJpegBytes = avg,
                     includeSilentAudio = config.includeSilentAudio,
-                    isSampled = true,
-                    exactFrameCount = count
+                    isSampled = true
                 )
             }
-            val source = ImageDecoder.createSource(context.contentResolver, uri)
-            val decoded = ImageDecoder.decodeBitmap(source) { d, _, _ -> d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE }
+            val maxTargetDim = (max(config.width, config.height) * config.zoom.coerceIn(1f, 3f)).roundToInt().coerceAtMost(1472)
+            val decoded = decodeSizedStillBitmap(context, uri, maxTargetDim = maxTargetDim)
             val prepared = prepareBadgeFrame(decoded, config)
             if (decoded !== prepared) decoded.recycle()
             val jpgSize = compressJpeg(prepared, config.quality.jpegQuality).size
             prepared.recycle()
             val repeatFrames = 2
             val staticFps = 1
-            AviSizeEstimator.estimate(
-                durationMs = 2000L,
+            AviSizeEstimator.estimateFromPaddedVideoTotal(
+                totalPaddedVideoBytes = AviSizeEstimator.paddedSize(jpgSize).toLong() * repeatFrames,
+                frameCount = repeatFrames,
                 fps = staticFps,
-                avgJpegBytes = jpgSize,
                 includeSilentAudio = false,
-                isSampled = true,
-                exactFrameCount = repeatFrames
+                isSampled = true
             )
         }.getOrElse {
             AviSizeEstimator.estimate(
@@ -346,29 +448,34 @@ object MediaConverter {
         slideFramings: List<SlideFraming> = emptyList()
     ): SizeEstimate = withContext(Dispatchers.Default) {
         val cadence = computeSlideshowCadence(secondsPerSlide, uris.size)
-        val totalFrames = cadence.framesPerSlide * uris.size.coerceAtLeast(1)
-        val totalDurMs = (totalFrames * 1000L) / cadence.fps
-        val sizes = uris.take(4).indices.mapNotNull { idx ->
+        var totalFrames = 0
+        var totalPaddedVideoBytes = 0L
+        var anySampled = false
+        for (idx in uris.indices) {
             val uri = uris[idx]
-            runCatching {
-                val slideConfig = slideFramings.getOrNull(idx)?.applyTo(config) ?: config
-                val source = ImageDecoder.createSource(context.contentResolver, uri)
-                val decoded = ImageDecoder.decodeBitmap(source) { d, _, _ -> d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE }
+            val slideConfig = slideFramings.getOrNull(idx)?.applyTo(config) ?: config
+            val maxTargetDim = (max(slideConfig.width, slideConfig.height) * slideConfig.zoom.coerceIn(1f, 3f))
+                .roundToInt().coerceAtMost(1472)
+            val paddedSlideBytes = runCatching {
+                val decoded = decodeSizedStillBitmap(context, uri, maxTargetDim = maxTargetDim)
                 val prepared = prepareBadgeFrame(decoded, slideConfig)
                 if (decoded !== prepared) decoded.recycle()
                 val sz = compressJpeg(prepared, slideConfig.quality.jpegQuality).size
                 prepared.recycle()
-                sz
-            }.getOrNull()
+                anySampled = true
+                AviSizeEstimator.paddedSize(sz)
+            }.getOrElse {
+                AviSizeEstimator.paddedSize(AviSizeEstimator.baselineJpegBytes(slideConfig.quality, slideConfig.boostContrast))
+            }
+            totalFrames += cadence.framesPerSlide
+            totalPaddedVideoBytes += paddedSlideBytes.toLong() * cadence.framesPerSlide
         }
-        val avg = if (sizes.isNotEmpty()) sizes.average().roundToInt() else AviSizeEstimator.baselineJpegBytes(config.quality, config.boostContrast)
-        AviSizeEstimator.estimate(
-            durationMs = totalDurMs,
+        AviSizeEstimator.estimateFromPaddedVideoTotal(
+            totalPaddedVideoBytes = totalPaddedVideoBytes,
+            frameCount = totalFrames.coerceAtLeast(1),
             fps = cadence.fps,
-            avgJpegBytes = avg,
             includeSilentAudio = false,
-            isSampled = sizes.isNotEmpty(),
-            exactFrameCount = totalFrames
+            isSampled = anySampled
         )
     }
 
@@ -392,29 +499,33 @@ object MediaConverter {
         val fm = paint.fontMetrics
         val baselineOffset = -(fm.ascent + fm.descent) / 2f
         val textWidth = paint.measureText(cleanText)
+        val timeline = computeMarqueeTimeline(textWidth, config.width, speedPxPerFrame, config.fps, staticCentered)
 
-        val totalFrames = if (staticCentered || speedPxPerFrame <= 0.1f) {
-            config.fps.coerceIn(2, 12)
-        } else {
-            val totalTravel = config.width + textWidth + 48f
-            val step = speedPxPerFrame.coerceIn(4f, 40f)
-            max(8, (totalTravel / step).roundToInt()).coerceAtMost(96)
-        }
         val bmp = Bitmap.createBitmap(config.width, config.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
-        canvas.drawColor(bgColor)
-        canvas.drawText(cleanText, (config.width - textWidth) / 2f, (config.height / 2f) + baselineOffset, paint)
-        val sampleJpgSize = compressJpeg(bmp, config.quality.jpegQuality).size
+        val sampleSizes = if (timeline.actualStepPx <= 0f) {
+            canvas.drawColor(bgColor)
+            canvas.drawText(cleanText, (config.width - textWidth) / 2f, (config.height / 2f) + baselineOffset, paint)
+            listOf(AviSizeEstimator.paddedSize(compressJpeg(bmp, config.quality.jpegQuality).size))
+        } else {
+            val indices = listOf(0, timeline.totalFrames / 3, (timeline.totalFrames * 2) / 3).distinct()
+            indices.map { idx ->
+                canvas.drawColor(bgColor)
+                val x = config.width - (idx * timeline.actualStepPx)
+                val y = (config.height / 2f) + baselineOffset
+                canvas.drawText(cleanText, x, y, paint)
+                AviSizeEstimator.paddedSize(compressJpeg(bmp, config.quality.jpegQuality).size)
+            }
+        }
         bmp.recycle()
 
-        val durMs = (totalFrames * 1000L) / config.fps
-        AviSizeEstimator.estimate(
-            durationMs = durMs,
+        val avgPadded = sampleSizes.average().roundToInt()
+        AviSizeEstimator.estimateFromPaddedVideoTotal(
+            totalPaddedVideoBytes = avgPadded.toLong() * timeline.totalFrames,
+            frameCount = timeline.totalFrames,
             fps = config.fps,
-            avgJpegBytes = sampleJpgSize,
             includeSilentAudio = config.includeSilentAudio,
-            isSampled = true,
-            exactFrameCount = totalFrames
+            isSampled = true
         )
     }
 
@@ -453,18 +564,18 @@ object MediaConverter {
                 MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
             )?.toIntOrNull() ?: 0
 
-            val frameCount = max(1, ((durationMs / 1000.0) * config.fps).roundToInt()).coerceAtMost(720)
-            val stepUs = (durationMs * 1000L) / frameCount
+            val timeline = computeVideoEncodeTimeline(durationMs.toLong(), config.fps)
+            val audioEndMs = min(effectiveEnd, effectiveStart + timeline.encodedDurationMs.toLong())
 
             val audioJob = if (config.includeSilentAudio) {
-                val targetAudioSamples = ((frameCount.toDouble() / config.fps.toDouble()) *
+                val targetAudioSamples = ((timeline.frameCount.toDouble() / timeline.outputFps.toDouble()) *
                     Pcm16kMonoResampler.TARGET_SAMPLE_RATE.toDouble()).roundToInt()
                 async(Dispatchers.Default) {
                     FastAudioExtractor.extractPcm16kMonoLe(
                         context = context,
                         uri = uri,
                         effectiveStartMs = effectiveStart,
-                        effectiveEndMs = effectiveEnd,
+                        effectiveEndMs = audioEndMs,
                         targetSampleCount = targetAudioSamples,
                         isActiveCheck = { coroutineContext[kotlinx.coroutines.Job]?.isActive != false }
                     )
@@ -478,8 +589,8 @@ object MediaConverter {
                     config = config,
                     effectiveStartMs = effectiveStart,
                     effectiveEndMs = effectiveEnd,
-                    frameCount = frameCount,
-                    stepUs = stepUs,
+                    frameCount = timeline.frameCount,
+                    stepUs = timeline.stepUs,
                     videoWidthHint = rawW,
                     videoHeightHint = rawH,
                     rotationHint = rawRot,
@@ -506,8 +617,12 @@ object MediaConverter {
                     longSide
                 }
 
-                for (i in 0 until frameCount) {
-                    val timeUs = (effectiveStart * 1000L) + (i * stepUs)
+                var lastValidJpg: ByteArray? = null
+                for (i in 0 until timeline.frameCount) {
+                    if (coroutineContext[kotlinx.coroutines.Job]?.isActive == false) {
+                        throw kotlinx.coroutines.CancellationException("Video encode cancelled")
+                    }
+                    val timeUs = (effectiveStart * 1000L) + (i * timeline.stepUs)
                     val raw = if (canScale) {
                         retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, dstBox, dstBox)
                             ?: retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, dstBox, dstBox)
@@ -515,15 +630,21 @@ object MediaConverter {
                         retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                             ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                     }
-                    if (raw != null) {
+                    val jpg = if (raw != null) {
                         val prepared = prepareBadgeFrame(raw, config)
                         if (raw !== prepared) raw.recycle()
-                        val jpg = compressJpeg(prepared, config.quality.jpegQuality)
-                        if (i == 0) thumbBytes = compressJpeg(prepared, 85)
+                        val encoded = compressJpeg(prepared, config.quality.jpegQuality)
+                        if (thumbBytes.isEmpty()) thumbBytes = compressJpeg(prepared, 85)
                         prepared.recycle()
+                        lastValidJpg = encoded
+                        encoded
+                    } else {
+                        lastValidJpg
+                    }
+                    if (jpg != null) {
                         jpegs += jpg
                     }
-                    onProgress((i + 1).toFloat() / frameCount.toFloat() * 0.9f)
+                    onProgress((i + 1).toFloat() / timeline.frameCount.toFloat() * 0.9f)
                 }
             }
             if (jpegs.isEmpty()) error("Unable to extract video frames from selected clip")
@@ -532,7 +653,7 @@ object MediaConverter {
                 jpegFrames = jpegs,
                 width = config.width,
                 height = config.height,
-                fps = config.fps,
+                fps = timeline.outputFps,
                 includeSilentAudio = config.includeSilentAudio,
                 pcmAudio16kMonoLe = pcmAudio
             )
@@ -542,9 +663,9 @@ object MediaConverter {
                 thumbnailJpeg = thumbBytes,
                 width = config.width,
                 height = config.height,
-                fps = config.fps,
+                fps = timeline.outputFps,
                 frameCount = jpegs.size,
-                durationMs = (jpegs.size * 1000) / config.fps
+                durationMs = (jpegs.size * 1000) / timeline.outputFps
             )
         } finally {
             runCatching { retriever.release() }
@@ -557,11 +678,13 @@ object MediaConverter {
         config: EncodeConfig,
         onProgress: (Float) -> Unit = {}
     ): EncodedClip = withContext(Dispatchers.Default) {
-        val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: error("Unable to open selected image/GIF")
+        val maxTargetDim = (max(config.width, config.height) * config.zoom.coerceIn(1f, 3f))
+            .roundToInt().coerceAtMost(1472)
 
-        if (GifDecoder.isGif(rawBytes)) {
-            val gifFrames = GifDecoder.decode(rawBytes)
+        if (isGifUri(context, uri)) {
+            val gifFrames = context.contentResolver.openInputStream(uri)?.use { stream ->
+                GifDecoder.decodeStream(stream, maxDurationMs = config.maxDurationMs, maxDim = maxTargetDim)
+            } ?: error("Unable to open selected GIF")
             if (gifFrames.isEmpty()) error("GIF contains no readable frames")
             val totalGifMs = gifFrames.sumOf { it.delayMs }.coerceAtLeast(250)
             val cappedMs = min(totalGifMs, config.maxDurationMs)
@@ -581,6 +704,10 @@ object MediaConverter {
             val cachedEncoded = HashMap<Int, ByteArray>()
 
             for (i in 0 until targetCount) {
+                if (coroutineContext[kotlinx.coroutines.Job]?.isActive == false) {
+                    gifFrames.forEach { it.bitmap.recycle() }
+                    throw kotlinx.coroutines.CancellationException("GIF encode cancelled")
+                }
                 val sampleTime = (i * stepMs).roundToInt() % totalGifMs
                 var srcIdx = endTimes.indexOfFirst { sampleTime < it }
                 if (srcIdx < 0) srcIdx = gifFrames.lastIndex
@@ -615,10 +742,7 @@ object MediaConverter {
         }
 
         // Static image (JPEG / PNG / WebP / HEIC) -> minimal 2-frame 1 fps video-only loop
-        val source = ImageDecoder.createSource(context.contentResolver, uri)
-        val decoded = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
-            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-        }
+        val decoded = decodeSizedStillBitmap(context, uri, maxTargetDim = maxTargetDim)
         val prepared = prepareBadgeFrame(decoded, config)
         if (decoded !== prepared) decoded.recycle()
         val jpg = compressJpeg(prepared, config.quality.jpegQuality)
@@ -662,14 +786,16 @@ object MediaConverter {
         var thumb = ByteArray(0)
 
         uris.forEachIndexed { idx, uri ->
-            val slideConfig = slideFramings.getOrNull(idx)?.applyTo(config) ?: config
-            val source = ImageDecoder.createSource(context.contentResolver, uri)
-            val decoded = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            if (coroutineContext[kotlinx.coroutines.Job]?.isActive == false) {
+                throw kotlinx.coroutines.CancellationException("Slideshow encode cancelled")
             }
+            val slideConfig = slideFramings.getOrNull(idx)?.applyTo(config) ?: config
+            val maxTargetDim = (max(slideConfig.width, slideConfig.height) * slideConfig.zoom.coerceIn(1f, 3f))
+                .roundToInt().coerceAtMost(1472)
+            val decoded = decodeSizedStillBitmap(context, uri, maxTargetDim = maxTargetDim)
             val prepared = prepareBadgeFrame(decoded, slideConfig)
             if (decoded !== prepared) decoded.recycle()
-            if (idx == 0) thumb = compressJpeg(prepared, 85)
+            if (thumb.isEmpty()) thumb = compressJpeg(prepared, 85)
             val jpg = compressJpeg(prepared, slideConfig.quality.jpegQuality)
             prepared.recycle()
             repeat(cadence.framesPerSlide) { jpegs += jpg }
@@ -723,30 +849,27 @@ object MediaConverter {
         val jpegs = mutableListOf<ByteArray>()
         var thumb = ByteArray(0)
 
-        if (staticCentered || speedPxPerFrame <= 0.1f) {
+        val timeline = computeMarqueeTimeline(textWidth, config.width, speedPxPerFrame, config.fps, staticCentered)
+
+        if (timeline.actualStepPx <= 0f) {
             canvas.drawColor(bgColor)
             val x = (config.width - textWidth) / 2f
             val y = (config.height / 2f) + baselineOffset
             canvas.drawText(cleanText, x, y, paint)
             val jpg = compressJpeg(frameBitmap, config.quality.jpegQuality)
             thumb = compressJpeg(frameBitmap, 85)
-            repeat(config.fps.coerceIn(2, 12)) { jpegs += jpg }
+            repeat(timeline.totalFrames) { jpegs += jpg }
         } else {
-            val totalTravel = config.width + textWidth + 48f
-            val step = speedPxPerFrame.coerceIn(4f, 40f)
-            val totalFrames = max(8, (totalTravel / step).roundToInt()).coerceAtMost(96)
-            val actualStep = totalTravel / totalFrames
-
-            for (i in 0 until totalFrames) {
+            for (i in 0 until timeline.totalFrames) {
                 canvas.drawColor(bgColor)
-                val x = config.width - (i * actualStep)
+                val x = config.width - (i * timeline.actualStepPx)
                 val y = (config.height / 2f) + baselineOffset
                 canvas.drawText(cleanText, x, y, paint)
                 jpegs += compressJpeg(frameBitmap, config.quality.jpegQuality)
-                if (i == totalFrames / 3) {
+                if (i == timeline.totalFrames / 3) {
                     thumb = compressJpeg(frameBitmap, 85)
                 }
-                onProgress((i + 1).toFloat() / totalFrames * 0.9f)
+                onProgress((i + 1).toFloat() / timeline.totalFrames * 0.9f)
             }
             if (thumb.isEmpty()) {
                 canvas.drawColor(bgColor)
@@ -779,41 +902,65 @@ object MediaConverter {
         encoded: EncodedClip,
         quality: QualityTier
     ): RenderedPreview = withContext(Dispatchers.Default) {
-        // Parse every 00dc MJPEG chunk & 01wb PCM audio chunk so preview shows exact
-        // compressed JPEG frames, selected FPS cadence, and 16 kHz mono audio track.
+        // Structurally walk RIFF/LIST 'movi' so exact preview retains compressed JPEG slices + PCM audio
+        // instead of allocating hundreds of MiB of upfront decoded Bitmaps.
         val bytes = encoded.aviBytes
-        val frames = mutableListOf<Bitmap>()
+        val frameJpegs = mutableListOf<ByteArray>()
         val pcmOut = ByteArrayOutputStream()
-        var i = 0
-        while (i + 8 <= bytes.size) {
-            val isVideo = bytes[i] == '0'.code.toByte() && bytes[i + 1] == '0'.code.toByte() &&
-                bytes[i + 2] == 'd'.code.toByte() && bytes[i + 3] == 'c'.code.toByte()
-            val isAudio = !isVideo && bytes[i] == '0'.code.toByte() && bytes[i + 1] == '1'.code.toByte() &&
-                bytes[i + 2] == 'w'.code.toByte() && bytes[i + 3] == 'b'.code.toByte()
-            if (isVideo || isAudio) {
-                val chunkSize = (bytes[i + 4].toInt() and 0xFF) or
-                    ((bytes[i + 5].toInt() and 0xFF) shl 8) or
-                    ((bytes[i + 6].toInt() and 0xFF) shl 16) or
-                    ((bytes[i + 7].toInt() and 0xFF) shl 24)
-                val start = i + 8
-                val end = (start + chunkSize).coerceAtMost(bytes.size)
-                if (chunkSize >= 0 && start <= end) {
-                    if (isVideo && chunkSize > 16) {
-                        val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, start, end - start)
-                        if (bmp != null) frames += bmp
-                    } else if (isAudio && end > start) {
-                        pcmOut.write(bytes, start, end - start)
-                    }
-                    i = end + (chunkSize and 1)
-                } else {
-                    i++
+
+        fun u32Le(off: Int): Long = (bytes[off].toLong() and 0xFFL) or
+            ((bytes[off + 1].toLong() and 0xFFL) shl 8) or
+            ((bytes[off + 2].toLong() and 0xFFL) shl 16) or
+            ((bytes[off + 3].toLong() and 0xFFL) shl 24)
+
+        fun matches4(off: Int, a: Char, b: Char, c: Char, d: Char): Boolean =
+            off + 4 <= bytes.size &&
+                bytes[off] == a.code.toByte() &&
+                bytes[off + 1] == b.code.toByte() &&
+                bytes[off + 2] == c.code.toByte() &&
+                bytes[off + 3] == d.code.toByte()
+
+        if (bytes.size >= 12 && matches4(0, 'R', 'I', 'F', 'F') && matches4(8, 'A', 'V', 'I', ' ')) {
+            val riffEnd = min(bytes.size.toLong(), 8L + u32Le(4)).toInt()
+            var pos = 12
+            var moviStart = -1
+            var moviEnd = -1
+            while (pos + 8 <= riffEnd) {
+                val chunkSize = u32Le(pos + 4).coerceAtLeast(0L)
+                val dataStart = pos + 8
+                val dataEnd = min(riffEnd.toLong(), dataStart + chunkSize).toInt()
+                if (matches4(pos, 'L', 'I', 'S', 'T') && dataStart + 4 <= dataEnd && matches4(dataStart, 'm', 'o', 'v', 'i')) {
+                    moviStart = dataStart + 4
+                    moviEnd = dataEnd
+                    break
                 }
-            } else {
-                i++
+                val step = 8L + ((chunkSize + 1L) and -2L)
+                if (step <= 8L || pos + step > riffEnd) break
+                pos += step.toInt()
+            }
+
+            if (moviStart in 0 until moviEnd) {
+                var cPos = moviStart
+                while (cPos + 8 <= moviEnd) {
+                    if (coroutineContext[kotlinx.coroutines.Job]?.isActive == false) {
+                        throw kotlinx.coroutines.CancellationException("Preview parse cancelled")
+                    }
+                    val subSize = u32Le(cPos + 4).coerceAtLeast(0L)
+                    val payloadStart = cPos + 8
+                    val payloadEnd = min(moviEnd.toLong(), payloadStart + subSize).toInt()
+                    if (matches4(cPos, '0', '0', 'd', 'c') && subSize > 16L && payloadEnd > payloadStart) {
+                        frameJpegs += bytes.copyOfRange(payloadStart, payloadEnd)
+                    } else if (matches4(cPos, '0', '1', 'w', 'b') && payloadEnd > payloadStart) {
+                        pcmOut.write(bytes, payloadStart, payloadEnd - payloadStart)
+                    }
+                    val step = 8L + ((subSize + 1L) and -2L)
+                    if (step <= 8L || cPos + step > moviEnd) break
+                    cPos += step.toInt()
+                }
             }
         }
         RenderedPreview(
-            frames = frames,
+            frameJpegs = frameJpegs,
             fps = encoded.fps,
             quality = quality,
             aviSizeBytes = bytes.size,

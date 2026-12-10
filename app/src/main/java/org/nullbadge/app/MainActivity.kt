@@ -18,7 +18,6 @@ import org.nullbadge.app.ui.theme.NullBadgeTheme
 
 class MainActivity : ComponentActivity() {
     private val viewModel: NullBadgeViewModel by viewModels()
-    private var pendingBleAction: (() -> Unit)? = null
     private var blePermissionInFlight: Boolean = false
     private var pendingCameraAction: (() -> Unit)? = null
     private var cameraPermissionInFlight: Boolean = false
@@ -27,12 +26,11 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         blePermissionInFlight = false
-        val action = pendingBleAction
-        pendingBleAction = null
+        val action = viewModel.consumePendingBleAction()
         if (shouldProceedAfterBlePermissionResult(results, hasBlePermissions())) {
             action?.invoke()
         } else {
-            viewModel.notifyBanner("Allow Nearby devices permission to scan or connect")
+            viewModel.notifyBanner(blePermissionDeniedMessage())
         }
     }
 
@@ -69,6 +67,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        blePermissionInFlight = savedInstanceState?.getBoolean("ble_perm_in_flight") ?: false
+        cameraPermissionInFlight = savedInstanceState?.getBoolean("cam_perm_in_flight") ?: false
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.BLACK)
@@ -100,6 +100,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("ble_perm_in_flight", blePermissionInFlight)
+        outState.putBoolean("cam_perm_in_flight", cameraPermissionInFlight)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun blePermissionDeniedMessage(): String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        "Allow Nearby devices permission to scan or connect"
+    } else {
+        "Allow Location permission to scan for badges (required on Android 11 and below)"
+    }
+
     private fun requiredBlePermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
@@ -122,11 +134,11 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            pendingBleAction = null
+            viewModel.pendingBleAction = null
             blePermissionInFlight = false
             onGranted()
         } else {
-            pendingBleAction = onGranted
+            viewModel.pendingBleAction = onGranted
             if (!blePermissionInFlight) {
                 blePermissionInFlight = true
                 blePermissionLauncher.launch(missing.toTypedArray())

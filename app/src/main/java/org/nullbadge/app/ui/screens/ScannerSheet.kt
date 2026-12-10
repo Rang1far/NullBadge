@@ -48,6 +48,10 @@ import androidx.compose.ui.unit.dp
 import org.nullbadge.app.ble.ScannedBadge
 import org.nullbadge.app.ui.theme.NullPalette
 
+private val STRICT_MAC_REGEX = Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+
+internal fun isValidMacAddress(raw: String): Boolean = STRICT_MAC_REGEX.matches(raw.trim())
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ScannerSheet(
@@ -126,6 +130,8 @@ fun ScannerSheet(
             Spacer(Modifier.height(10.dp))
 
             // Direct MAC connect fallback
+            val trimmedMac = manualMac.trim()
+            val validManualMac = isValidMacAddress(trimmedMac)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -136,13 +142,19 @@ fun ScannerSheet(
                     onValueChange = { manualMac = it.uppercase() },
                     label = { Text("Direct MAC") },
                     placeholder = { Text("AA:BB:CC:DD:EE:FF") },
+                    isError = trimmedMac.isNotEmpty() && !validManualMac,
+                    supportingText = if (trimmedMac.isNotEmpty() && !validManualMac) {
+                        { Text("Enter valid hex format AA:BB:CC:DD:EE:FF") }
+                    } else {
+                        null
+                    },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.labelMedium,
                     modifier = Modifier.weight(1f)
                 )
                 OutlinedButton(
-                    onClick = { onConnect(manualMac.trim(), "Smart Badge") },
-                    enabled = manualMac.trim().length >= 17
+                    onClick = { onConnect(trimmedMac, "Smart Badge") },
+                    enabled = validManualMac
                 ) {
                     Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))

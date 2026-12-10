@@ -26,6 +26,7 @@ data class Legacy9eFrame(
     val payload: ByteArray
 ) {
     val isAck: Boolean get() = (flags and 0x80) != 0
+    val serial: Int get() = (flags ushr 3) and 0x0F
 }
 
 object Legacy9eCodec {
@@ -76,9 +77,15 @@ object Legacy9eCodec {
     fun parse(raw: ByteArray): Legacy9eFrame? {
         if (raw.size < 6 || (raw[0].toInt() and 0xFF) != 0x9E) return null
         val plen = (raw[4].toInt() and 0xFF) or ((raw[5].toInt() and 0xFF) shl 8)
-        if (raw.size < 6 + plen) return null
+        if (raw.size != 6 + plen) return null
+        var expectedCk = 0
+        for (i in 2 until 6 + plen) {
+            expectedCk = (expectedCk + (raw[i].toInt() and 0xFF)) and 0xFF
+        }
+        val checksum = raw[1].toInt() and 0xFF
+        if (checksum != expectedCk) return null
         return Legacy9eFrame(
-            checksum = raw[1].toInt() and 0xFF,
+            checksum = checksum,
             flags = raw[2].toInt() and 0xFF,
             cmd = raw[3].toInt() and 0xFF,
             payload = raw.copyOfRange(6, 6 + plen)

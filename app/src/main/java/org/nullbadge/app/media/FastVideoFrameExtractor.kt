@@ -135,9 +135,12 @@ internal object FastVideoFrameExtractor {
     ): ExtractedFrames = coroutineScope {
         val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val poolCapacity = workerCount * 2
+        val allocatedBitmaps = ArrayList<Bitmap>(poolCapacity)
         val freeBitmaps = ArrayBlockingQueue<Bitmap>(poolCapacity)
         repeat(poolCapacity) {
-            freeBitmaps.offer(Bitmap.createBitmap(config.width, config.height, Bitmap.Config.ARGB_8888))
+            val bmp = Bitmap.createBitmap(config.width, config.height, Bitmap.Config.ARGB_8888)
+            allocatedBitmaps += bmp
+            freeBitmaps.offer(bmp)
         }
 
         val slotJobs = arrayOfNulls<Deferred<ByteArray>>(frameCount)
@@ -175,17 +178,21 @@ internal object FastVideoFrameExtractor {
             val thumb = if (thumbFuture.isCompleted) thumbFuture.await() else jpegs.first()
             ExtractedFrames(jpegs = jpegs, thumbnailJpeg = thumb)
         } catch (t: Throwable) {
-            spawnedJobs.forEach { job ->
-                try {
-                    job.cancelAndJoin()
-                } catch (_: Throwable) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                spawnedJobs.forEach { job ->
+                    runCatching { job.cancelAndJoin() }
                 }
             }
-            if (t is CancellationException) throw t
             throw t
         } finally {
-            while (true) {
-                val bmp = freeBitmaps.poll() ?: break
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                spawnedJobs.forEach { job ->
+                    if (!job.isCompleted) {
+                        runCatching { job.cancelAndJoin() }
+                    }
+                }
+            }
+            allocatedBitmaps.forEach { bmp ->
                 if (!bmp.isRecycled) bmp.recycle()
             }
         }
@@ -323,10 +330,10 @@ internal object FastVideoFrameExtractor {
             surface = Surface(surfaceTexture)
 
             // 3. Configure MediaCodec decoder feeding directly to Surface
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(trackFormat, surface, null, 0)
-                start()
-            }
+            val createdCodec = MediaCodec.createDecoderByType(mime)
+            codec = createdCodec
+            createdCodec.configure(trackFormat, surface, null, 0)
+            createdCodec.start()
 
             val startUs = effectiveStartMs * 1000L
             val endFeedLimitUs = effectiveEndMs * 1000L + 500_000L

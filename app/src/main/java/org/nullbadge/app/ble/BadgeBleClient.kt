@@ -18,10 +18,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -115,6 +118,80 @@ sealed interface ConnectionPhase {
 
 private class RcspAuthMismatchException(message: String) : Exception(message)
 
+private class MissingBagDirectoryException(message: String) : Exception(message)
+
+private class BrowseProtocolException(message: String) : Exception(message)
+
+private sealed interface TransferPacketResult {
+    data class Packet(val pkt: RcspPacket) : TransferPacketResult
+    data object Canceled : TransferPacketResult
+    data object TimedOut : TransferPacketResult
+}
+
+private class BleSession(val address: String) {
+    private val closedFlag = AtomicBoolean(false)
+    val closed: Boolean get() = closedFlag.get()
+
+    @Volatile
+    var gatt: BluetoothGatt? = null
+    @Volatile
+    var charAe01: BluetoothGattCharacteristic? = null
+    @Volatile
+    var charAe02: BluetoothGattCharacteristic? = null
+    @Volatile
+    var charFd02: BluetoothGattCharacteristic? = null
+    @Volatile
+    var charBattery: BluetoothGattCharacteristic? = null
+
+    val negotiatedMtu = AtomicInteger(23)
+    val rxAe02Channel = Channel<ByteArray>(capacity = 128, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val rxLegacyChannel = Channel<ByteArray>(capacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    val connectSignal = CompletableDeferred<Unit>()
+    val mtuSignal = CompletableDeferred<Int>()
+    val servicesSignal = CompletableDeferred<Unit>()
+    @Volatile
+    var descriptorSignal: CompletableDeferred<Int>? = null
+    @Volatile
+    var writeSignal: CompletableDeferred<Int>? = null
+    @Volatile
+    var readSignal: CompletableDeferred<ByteArray?>? = null
+    @Volatile
+    var batterySignal: CompletableDeferred<BadgeBatteryInfo>? = null
+    @Volatile
+    var latestBattery: BadgeBatteryInfo? = null
+
+    fun close() {
+        if (!closedFlag.compareAndSet(false, true)) return
+        val activeGatt = gatt
+        gatt = null
+        charAe01 = null
+        charAe02 = null
+        charFd02 = null
+        charBattery = null
+        latestBattery = null
+
+        val closedErr = IllegalStateException("Session closed")
+        connectSignal.completeExceptionally(closedErr)
+        servicesSignal.completeExceptionally(closedErr)
+        mtuSignal.complete(23)
+        descriptorSignal?.complete(BluetoothGatt.GATT_FAILURE)
+        writeSignal?.complete(BluetoothGatt.GATT_FAILURE)
+        readSignal?.complete(null)
+        batterySignal?.cancel()
+        rxAe02Channel.close()
+        rxLegacyChannel.close()
+
+        if (activeGatt != null) {
+            try {
+                activeGatt.disconnect()
+            } finally {
+                runCatching { activeGatt.close() }
+            }
+        }
+    }
+}
+
 internal fun isRawRcspAuthPacket(pkt: ByteArray): Boolean {
     if (pkt.size >= 3 && pkt[0] == 0xFE.toByte() && pkt[1] == 0xDC.toByte() && pkt[2] == 0xBA.toByte()) {
         return false
@@ -159,32 +236,28 @@ class BadgeBleClient(private val context: Context) {
     private val _uploadProgress = MutableStateFlow<UploadProgress?>(null)
     val uploadProgress: StateFlow<UploadProgress?> = _uploadProgress.asStateFlow()
 
-    private var gatt: BluetoothGatt? = null
-    private var charAe01: BluetoothGattCharacteristic? = null
-    private var charAe02: BluetoothGattCharacteristic? = null
-    private var charFd02: BluetoothGattCharacteristic? = null
-    private var charBattery: BluetoothGattCharacteristic? = null
-
-    private var rxAe02Channel = Channel<ByteArray>(Channel.UNLIMITED)
-    private var rxLegacyChannel = Channel<ByteArray>(Channel.UNLIMITED)
-    private var connectSignal: CompletableDeferred<Unit>? = null
-    private var mtuSignal: CompletableDeferred<Int>? = null
-    private var servicesSignal: CompletableDeferred<Unit>? = null
-    private var descriptorSignal: CompletableDeferred<Int>? = null
-    private var writeSignal: CompletableDeferred<Int>? = null
-    private var readSignal: CompletableDeferred<ByteArray?>? = null
-    private var batterySignal: CompletableDeferred<BadgeBatteryInfo>? = null
     @Volatile
-    private var latestBattery: BadgeBatteryInfo? = null
+    private var activeSession: BleSession? = null
 
     private val uploadCancelRequested = AtomicBoolean(false)
     private val uploadCommitting = AtomicBoolean(false)
     @Volatile
     private var cancelSignal: CompletableDeferred<Unit>? = null
 
+    @Volatile
     private var activeScanCallback: ScanCallback? = null
 
-    fun isBluetoothReady(): Boolean = adapter?.isEnabled == true
+    fun isBluetoothReady(): Boolean = try {
+        adapter?.isEnabled == true
+    } catch (_: SecurityException) {
+        false
+    }
+
+    private fun scanPermissionErrorMessage(): String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        "Allow Nearby devices permission to scan"
+    } else {
+        "Allow Location permission to scan for badges (required on Android 11 and below)"
+    }
 
     private fun hasScanPermission(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
@@ -216,15 +289,29 @@ class BadgeBleClient(private val context: Context) {
     fun startScan() {
         if (!hasScanPermission()) {
             _isScanning.value = false
-            _phase.value = ConnectionPhase.Error("Allow Nearby devices permission to scan")
+            _phase.value = ConnectionPhase.Error(scanPermissionErrorMessage())
             return
         }
-        val bt = adapter ?: return
-        if (!bt.isEnabled) {
+        val bt = adapter ?: run {
+            _isScanning.value = false
+            _phase.value = ConnectionPhase.Error("Bluetooth unavailable")
+            return
+        }
+        val btEnabled = try {
+            bt.isEnabled
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!btEnabled) {
+            _isScanning.value = false
             _phase.value = ConnectionPhase.Error("Bluetooth is turned off")
             return
         }
-        val scanner = bt.bluetoothLeScanner ?: return
+        val scanner = bt.bluetoothLeScanner ?: run {
+            _isScanning.value = false
+            _phase.value = ConnectionPhase.Error("BLE scanner unavailable")
+            return
+        }
         stopScan()
         _scannedDevices.value = emptyList()
         _isScanning.value = true
@@ -256,8 +343,11 @@ class BadgeBleClient(private val context: Context) {
             }
 
             override fun onScanFailed(errorCode: Int) {
+                activeScanCallback = null
                 _isScanning.value = false
-                _phase.value = ConnectionPhase.Error("BLE scan failed (code $errorCode)")
+                if (_phase.value !is ConnectionPhase.Connected && _phase.value !is ConnectionPhase.Connecting) {
+                    _phase.value = ConnectionPhase.Error("BLE scan failed (code $errorCode)")
+                }
             }
         }
         activeScanCallback = callback
@@ -269,7 +359,9 @@ class BadgeBleClient(private val context: Context) {
         } catch (se: SecurityException) {
             activeScanCallback = null
             _isScanning.value = false
-            _phase.value = ConnectionPhase.Error("Allow Nearby devices permission to scan (${se.message ?: "denied"})")
+            if (_phase.value !is ConnectionPhase.Connected && _phase.value !is ConnectionPhase.Connecting) {
+                _phase.value = ConnectionPhase.Error("${scanPermissionErrorMessage()} (${se.message ?: "denied"})")
+            }
         }
     }
 
@@ -283,96 +375,125 @@ class BadgeBleClient(private val context: Context) {
     suspend fun connect(address: String, displayName: String = "Smart Badge"): Result<ConnectionPhase.Connected> =
         withContext(Dispatchers.IO) {
             ioMutex.withLock {
-            stopScan()
-            disconnectInternal()
-            if (!hasConnectPermission()) {
-                val msg = "Allow Nearby devices permission to connect"
-                _phase.value = ConnectionPhase.Error(msg)
-                return@withLock Result.failure(SecurityException(msg))
-            }
-            val bt = adapter ?: return@withLock Result.failure(IllegalStateException("Bluetooth unavailable"))
-            if (!bt.isEnabled) return@withLock Result.failure(IllegalStateException("Enable Bluetooth first"))
+                stopScan()
+                closeActiveSession()
+                if (!hasConnectPermission()) {
+                    val msg = "Allow Nearby devices permission to connect"
+                    _phase.value = ConnectionPhase.Error(msg)
+                    return@withLock Result.failure(SecurityException(msg))
+                }
+                val bt = adapter ?: run {
+                    val msg = "Bluetooth unavailable"
+                    _phase.value = ConnectionPhase.Error(msg)
+                    return@withLock Result.failure(IllegalStateException(msg))
+                }
+                val btEnabled = try {
+                    bt.isEnabled
+                } catch (_: SecurityException) {
+                    false
+                }
+                if (!btEnabled) {
+                    val msg = "Enable Bluetooth first"
+                    _phase.value = ConnectionPhase.Error(msg)
+                    return@withLock Result.failure(IllegalStateException(msg))
+                }
 
-            return@withLock runCatching {
-                val device = bt.getRemoteDevice(address)
-                val maxAttempts = 3
-                var lastErr: Throwable? = null
-                for (outerAttempt in 0 until maxAttempts) {
-                    if (outerAttempt > 0) {
-                        disconnectInternal()
-                        _phase.value = ConnectionPhase.Connecting(
-                            address = address,
-                            name = displayName,
-                            stage = "Retrying connection (${outerAttempt}/${maxAttempts - 1})..."
-                        )
-                        delay(350)
-                    }
-                    try {
-                        return@runCatching connectAttempt(bt, device, address, displayName)
-                    } catch (err: Throwable) {
-                        if (err is kotlinx.coroutines.CancellationException &&
-                            err !is kotlinx.coroutines.TimeoutCancellationException
-                        ) {
-                            throw err
+                return@withLock try {
+                    val device = bt.getRemoteDevice(address)
+                    val maxAttempts = 3
+                    var lastErr: Throwable? = null
+                    for (outerAttempt in 0 until maxAttempts) {
+                        if (outerAttempt > 0) {
+                            closeActiveSession()
+                            _phase.value = ConnectionPhase.Connecting(
+                                address = address,
+                                name = displayName,
+                                stage = "Retrying connection (${outerAttempt}/${maxAttempts - 1})..."
+                            )
+                            delay(350)
                         }
-                        if (err is UnsupportedBadgeException) {
-                            throw err
+                        try {
+                            return@withLock Result.success(connectAttempt(device, address, displayName))
+                        } catch (err: Throwable) {
+                            if (err is CancellationException && err !is TimeoutCancellationException) {
+                                throw err
+                            }
+                            if (err is UnsupportedBadgeException) {
+                                throw err
+                            }
+                            lastErr = err
+                            Log.w(
+                                "BadgeBleClient",
+                                "Connect attempt ${outerAttempt + 1}/$maxAttempts failed: ${err.message}"
+                            )
                         }
-                        lastErr = err
-                        Log.w(
-                            "BadgeBleClient",
-                            "Connect attempt ${outerAttempt + 1}/$maxAttempts failed: ${err.message}"
-                        )
                     }
-                }
-                throw lastErr ?: IllegalStateException("Failed to connect to $address")
-            }.onFailure { err ->
-                disconnectInternal()
-                if (err is UnsupportedBadgeException) {
-                    _phase.value = ConnectionPhase.Unsupported(err.info)
-                } else {
-                    val msg = err.message ?: ""
-                    val hint = when {
-                        msg.contains("status=133") ->
-                            "BLE connection failed (status=133). Make sure the badge is in pairing mode and check that you selected the right device."
-                        err is kotlinx.coroutines.TimeoutCancellationException ||
-                            msg.contains("timeout", ignoreCase = true) ||
-                            msg.contains("timed out", ignoreCase = true) ||
-                            msg.contains("Disconnected", ignoreCase = true) ->
-                            "Connection timed out. Make sure the badge is in pairing mode and try again."
-                        else ->
-                            "$msg — Make sure the badge is in pairing mode and try again."
+                    throw lastErr ?: IllegalStateException("Failed to connect to $address")
+                } catch (err: Throwable) {
+                    closeActiveSession()
+                    if (err is CancellationException && err !is TimeoutCancellationException) {
+                        _phase.value = ConnectionPhase.Disconnected
+                        throw err
                     }
-                    _phase.value = ConnectionPhase.Error(hint, address = address, name = displayName)
+                    if (err is UnsupportedBadgeException) {
+                        _phase.value = ConnectionPhase.Unsupported(err.info)
+                    } else {
+                        val msg = err.message ?: ""
+                        val hint = when {
+                            msg.contains("status=133") ->
+                                "BLE connection failed (status=133). Make sure the badge is in pairing mode and check that you selected the right device."
+                            err is TimeoutCancellationException ||
+                                msg.contains("timeout", ignoreCase = true) ||
+                                msg.contains("timed out", ignoreCase = true) ||
+                                msg.contains("Disconnected", ignoreCase = true) ->
+                                "Connection timed out. Make sure the badge is in pairing mode and try again."
+                            else ->
+                                "$msg — Make sure the badge is in pairing mode and try again."
+                        }
+                        _phase.value = ConnectionPhase.Error(hint, address = address, name = displayName)
+                    }
+                    Result.failure(err)
                 }
             }
-        }
         }
 
     private suspend fun connectAttempt(
-        bt: BluetoothAdapter,
         device: BluetoothDevice,
         address: String,
         displayName: String
     ): ConnectionPhase.Connected {
         _phase.value = ConnectionPhase.Connecting(address, displayName, "Opening GATT link...")
-        rxAe02Channel = Channel(Channel.UNLIMITED)
-        rxLegacyChannel = Channel(Channel.UNLIMITED)
-        mtuSignal = CompletableDeferred()
-        servicesSignal = CompletableDeferred()
 
-        var connectedAttempt = false
+        var active: BleSession? = null
         for (attempt in 0..1) {
-            val signal = CompletableDeferred<Unit>()
-            connectSignal = signal
-            gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            val candidate = BleSession(address)
+            closeActiveSession()
+            activeSession = candidate
+            val callback = createGattCallback(candidate)
+            val createdGatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+            if (createdGatt == null) {
+                candidate.close()
+                if (activeSession === candidate) activeSession = null
+                if (attempt == 0) {
+                    delay(250)
+                    continue
+                }
+                error("connectGatt returned null")
+            }
+            candidate.gatt = createdGatt
+            if (candidate.closed) {
+                runCatching { createdGatt.close() }
+                error("Disconnected")
+            }
             try {
-                withTimeout(3_000) { signal.await() }
-                connectedAttempt = true
+                withTimeout(3_000) { candidate.connectSignal.await() }
+                active = candidate
                 break
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                candidate.close()
+                if (activeSession === candidate) activeSession = null
+                if (e is CancellationException && e !is TimeoutCancellationException) throw e
                 val isGatt133 = e.message?.contains("status=133") == true
-                disconnectInternal()
                 if (isGatt133 && attempt == 0) {
                     Log.w("BadgeBleClient", "Transient GATT 133 on connect to $address; retrying once")
                     _phase.value = ConnectionPhase.Connecting(address, displayName, "Retrying GATT link...")
@@ -382,19 +503,31 @@ class BadgeBleClient(private val context: Context) {
                 throw e
             }
         }
-        if (!connectedAttempt) error("Failed to open GATT link")
+        val session = active ?: error("Failed to open GATT link")
+        val sessionGatt = session.gatt ?: error("GATT unavailable")
 
         _phase.value = ConnectionPhase.Connecting(address, displayName, "Negotiating MTU...")
-        gatt!!.requestMtu(517)
-        runCatching { withTimeout(4_000) { mtuSignal!!.await() } }
+        if (sessionGatt.requestMtu(517)) {
+            val negotiated = try {
+                withTimeout(4_000) { session.mtuSignal.await() }
+            } catch (ce: CancellationException) {
+                if (ce !is TimeoutCancellationException) throw ce
+                23
+            }
+            session.negotiatedMtu.set(negotiated.coerceIn(23, 517))
+        }
 
         _phase.value = ConnectionPhase.Connecting(address, displayName, "Discovering RCSP services...")
-        if (!gatt!!.discoverServices()) error("discoverServices failed")
-        withTimeout(8_000) { servicesSignal!!.await() }
+        if (!sessionGatt.discoverServices()) error("discoverServices failed")
+        withTimeout(8_000) { session.servicesSignal.await() }
 
-        val resolvedName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: displayName
-        val discoveredUuids = gatt!!.services.map { it.uuid.toString().lowercase() }
-        val rcspSvc = gatt!!.getService(RcspCodec.SERVICE_RCSP)
+        val resolvedName = try {
+            device.name?.takeIf { it.isNotBlank() } ?: displayName
+        } catch (_: SecurityException) {
+            displayName
+        }
+        val discoveredUuids = sessionGatt.services.map { it.uuid.toString().lowercase() }
+        val rcspSvc = sessionGatt.getService(RcspCodec.SERVICE_RCSP)
         val txChar = rcspSvc?.getCharacteristic(RcspCodec.CHAR_RCSP_TX)
         val rxChar = rcspSvc?.getCharacteristic(RcspCodec.CHAR_RCSP_RX)
         if (rcspSvc == null || txChar == null || rxChar == null) {
@@ -412,32 +545,66 @@ class BadgeBleClient(private val context: Context) {
                 )
             )
         }
-        charAe01 = txChar
-        charAe02 = rxChar
+        session.charAe01 = txChar
+        session.charAe02 = rxChar
 
-        enableNotify(charAe02!!, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+        enableNotify(session, rxChar, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE, required = true)
 
-        val legacySvc = gatt!!.getService(Legacy9eCodec.SERVICE_LEGACY)
-        if (legacySvc != null) {
-            charFd02 = legacySvc.getCharacteristic(Legacy9eCodec.CHAR_LEGACY_TX)
-            legacySvc.getCharacteristic(Legacy9eCodec.CHAR_LEGACY_RX1)?.let {
-                runCatching { enableNotify(it, BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) }
+        val legacySvc = sessionGatt.getService(Legacy9eCodec.SERVICE_LEGACY)
+        val fd02 = legacySvc?.getCharacteristic(Legacy9eCodec.CHAR_LEGACY_TX)
+        if (legacySvc == null || fd02 == null) {
+            throw UnsupportedBadgeException(
+                UnsupportedBadgeInfo(
+                    address = address,
+                    deviceName = resolvedName,
+                    reason = "Unsupported RCSP device (not a Smart Badge)",
+                    detail = "Missing badge media channel (c2e6fd00). Earbuds or generic RCSP devices cannot receive badge video loops.",
+                    discoveredServices = discoveredUuids
+                )
+            )
+        }
+        session.charFd02 = fd02
+        val rx1 = legacySvc.getCharacteristic(Legacy9eCodec.CHAR_LEGACY_RX1)
+        val rx2 = legacySvc.getCharacteristic(Legacy9eCodec.CHAR_LEGACY_RX2)
+        val legacyRxCandidates = listOfNotNull(rx1, rx2)
+        var legacyNotifyOk = 0
+        var lastLegacyErr: Throwable? = null
+        for (ch in legacyRxCandidates) {
+            val cccdValue = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            } else {
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             }
-            legacySvc.getCharacteristic(Legacy9eCodec.CHAR_LEGACY_RX2)?.let {
-                runCatching { enableNotify(it, BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) }
+            try {
+                enableNotify(session, ch, cccdValue, required = true)
+                legacyNotifyOk++
+            } catch (ce: CancellationException) {
+                if (ce !is TimeoutCancellationException) throw ce
+                lastLegacyErr = ce
+            } catch (t: Throwable) {
+                lastLegacyErr = t
             }
         }
+        if (legacyRxCandidates.isNotEmpty() && legacyNotifyOk == 0) {
+            throw lastLegacyErr ?: IllegalStateException("Failed to enable legacy badge control notifications")
+        }
 
-        charBattery = gatt!!.getService(Legacy9eCodec.SERVICE_BATTERY)
+        val battChar = sessionGatt.getService(Legacy9eCodec.SERVICE_BATTERY)
             ?.getCharacteristic(Legacy9eCodec.CHAR_BATTERY_LEVEL)
-        charBattery?.let { battChar ->
-            runCatching { enableNotify(battChar, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) }
-            readBatteryLevel()
+        session.charBattery = battChar
+        if (battChar != null) {
+            try {
+                enableNotify(session, battChar, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE, required = false)
+            } catch (ce: CancellationException) {
+                if (ce !is TimeoutCancellationException) throw ce
+            } catch (_: Throwable) {
+            }
+            readBatteryLevel(session)
         }
 
         _phase.value = ConnectionPhase.Connecting(address, displayName, "Authenticating RcspAuth...")
         try {
-            performRcspAuth()
+            performRcspAuth(session)
         } catch (authMismatch: RcspAuthMismatchException) {
             throw UnsupportedBadgeException(
                 UnsupportedBadgeInfo(
@@ -452,6 +619,7 @@ class BadgeBleClient(private val context: Context) {
 
         _phase.value = ConnectionPhase.Connecting(address, displayName, "Reading badge info & BAG/...")
         val infoRsp = sendRcspAwaitRsp(
+            session,
             RcspCodec.OP_GET_TARGET_INFO,
             byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x00)
         )
@@ -461,49 +629,45 @@ class BadgeBleClient(private val context: Context) {
             BadgeTargetInfo()
         }
 
-        if (legacySvc == null || charFd02 == null) {
+        val hwInfo = queryLegacyHardwareInfo(session)
+        if (session.latestBattery == null && session.charFd02 != null) {
+            requestLegacyBatteryAwait(session, timeoutMs = 500L)
+        }
+        val bagFiles = try {
+            browseBagInternal(session)
+        } catch (missingBag: MissingBagDirectoryException) {
             throw UnsupportedBadgeException(
                 UnsupportedBadgeInfo(
                     address = address,
                     deviceName = resolvedName,
-                    reason = "Unsupported RCSP device (not a Smart Badge)",
-                    detail = "Missing badge media channel (c2e6fd00). Earbuds or generic RCSP devices cannot receive badge video loops.",
+                    reason = "Unsupported badge storage",
+                    detail = missingBag.message ?: "Required BAG/ directory missing on badge storage.",
+                    discoveredServices = discoveredUuids,
+                    sdkName = targetInfo.sdkName
+                )
+            )
+        } catch (protoErr: BrowseProtocolException) {
+            throw UnsupportedBadgeException(
+                UnsupportedBadgeInfo(
+                    address = address,
+                    deviceName = resolvedName,
+                    reason = "Unsupported badge storage",
+                    detail = protoErr.message ?: "Badge rejected file browse command.",
                     discoveredServices = discoveredUuids,
                     sdkName = targetInfo.sdkName
                 )
             )
         }
 
-        val hwInfo = queryLegacyHardwareInfo()
-        if (latestBattery == null && charFd02 != null) {
-            requestLegacyBatteryAwait(timeoutMs = 500L)
-        }
-        val bagFiles = try {
-            browseBagInternal()
-        } catch (browseErr: Throwable) {
-            if (hwInfo == null) {
-                throw UnsupportedBadgeException(
-                    UnsupportedBadgeInfo(
-                        address = address,
-                        deviceName = resolvedName,
-                        reason = "Unsupported badge storage",
-                        detail = "Could not query badge hardware telemetry or BAG/ storage (${browseErr.message ?: "unsupported"}).",
-                        discoveredServices = discoveredUuids,
-                        sdkName = targetInfo.sdkName
-                    )
-                )
-            }
-            throw browseErr
-        }
-
+        if (session.closed || session !== activeSession) error("Disconnected")
         val connected = ConnectionPhase.Connected(
             address = address,
             name = resolvedName,
             targetInfo = targetInfo,
             hardwareInfo = hwInfo,
             bagFiles = bagFiles,
-            batteryPercent = latestBattery?.percent,
-            isCharging = latestBattery?.isCharging == true
+            batteryPercent = session.latestBattery?.percent,
+            isCharging = session.latestBattery?.isCharging == true
         )
         _phase.value = connected
         return connected
@@ -511,71 +675,93 @@ class BadgeBleClient(private val context: Context) {
 
     suspend fun refreshState(): Result<ConnectionPhase.Connected> = withContext(Dispatchers.IO) {
         ioMutex.withLock {
+            val session = activeSession?.takeIf { !it.closed }
+                ?: return@withLock Result.failure(IllegalStateException("Badge not connected"))
             val current = _phase.value as? ConnectionPhase.Connected
                 ?: return@withLock Result.failure(IllegalStateException("Badge not connected"))
-            return@withLock runCatching {
-                refreshConnectedState(current, expectFreeMemChange = false)
+            return@withLock try {
+                Result.success(refreshConnectedState(session, current, expectFreeMemChange = false))
+            } catch (ce: CancellationException) {
+                if (ce !is TimeoutCancellationException) throw ce
+                Result.failure(ce)
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
         }
     }
 
     private suspend fun refreshConnectedState(
+        session: BleSession,
         current: ConnectionPhase.Connected,
         expectFreeMemChange: Boolean
     ): ConnectionPhase.Connected {
-        drainAndAckAe02Async()
-        val files = browseBagInternal()
+        ensureSessionActive(session)
+        drainAndAckAe02Async(session)
+        val files = browseBagInternal(session)
         if (expectFreeMemChange) delay(250)
         val prevFreeKb = current.hardwareInfo?.freeMemKb
-        var hw = queryLegacyHardwareInfo()
+        var hw = queryLegacyHardwareInfo(session)
         if (expectFreeMemChange && prevFreeKb != null) {
             var attempt = 0
             while ((hw == null || hw.freeMemKb == prevFreeKb) && attempt < 3) {
+                ensureSessionActive(session)
                 delay(350)
-                hw = queryLegacyHardwareInfo() ?: hw
+                hw = queryLegacyHardwareInfo(session) ?: hw
                 attempt++
             }
         }
-        if (charFd02 != null) {
-            requestLegacyBatteryAwait(timeoutMs = 450L)
+        if (session.charFd02 != null) {
+            requestLegacyBatteryAwait(session, timeoutMs = 450L)
         }
+        ensureSessionActive(session)
         val finalHw = hw ?: current.hardwareInfo
         val updated = current.copy(
             hardwareInfo = finalHw,
             bagFiles = files,
-            batteryPercent = latestBattery?.percent ?: current.batteryPercent,
-            isCharging = latestBattery?.isCharging ?: current.isCharging
+            batteryPercent = session.latestBattery?.percent ?: current.batteryPercent,
+            isCharging = session.latestBattery?.isCharging ?: current.isCharging
         )
-        _phase.value = updated
-        return updated
+        if (session === activeSession && !session.closed && _phase.value is ConnectionPhase.Connected) {
+            _phase.value = updated
+            return updated
+        }
+        error("Disconnected")
     }
 
     suspend fun uploadAvi(aviBytes: ByteArray, remoteName: String): Result<ConnectionPhase.Connected> =
         withContext(Dispatchers.IO) {
             ioMutex.withLock {
-            val current = _phase.value as? ConnectionPhase.Connected
-                ?: return@withLock Result.failure(IllegalStateException("Badge not connected"))
+                if (aviBytes.isEmpty()) {
+                    return@withLock Result.failure(IllegalArgumentException("AVI payload is empty"))
+                }
+                val session = activeSession?.takeIf { !it.closed }
+                    ?: return@withLock Result.failure(IllegalStateException("Badge not connected"))
+                val current = _phase.value as? ConnectionPhase.Connected
+                    ?: return@withLock Result.failure(IllegalStateException("Badge not connected"))
 
-            uploadCancelRequested.set(false)
-            uploadCommitting.set(false)
-            val cancelWake = CompletableDeferred<Unit>()
-            cancelSignal = cancelWake
+                uploadCancelRequested.set(false)
+                uploadCommitting.set(false)
+                val cancelWake = CompletableDeferred<Unit>()
+                cancelSignal = cancelWake
 
-            return@withLock try {
-                runCatching {
+                var transferStarted = false
+                var committed = false
+                var bytesSent = 0
+
+                return@withLock try {
                     Log.d("BadgeBleClient", "uploadAvi start: name=$remoteName bytes=${aviBytes.size}")
-                    drainAndAckAe02Async()
+                    drainAndAckAe02Async(session)
                     _uploadProgress.value = UploadProgress(remoteName, 0, aviBytes.size, "Preparing badge transfer...")
-                    setSendFileTypeBadge(cancelWake)
+                    setSendFileTypeBadge(session, cancelWake)
                     if (uploadCancelRequested.get()) throw UploadCanceledException()
 
-                    val rsp21 = sendRcspAwaitRsp(RcspCodec.OP_NOTIFY_PREPARE_ENV, byteArrayOf(0x00))
+                    val rsp21 = sendRcspAwaitRsp(session, RcspCodec.OP_NOTIFY_PREPARE_ENV, byteArrayOf(0x00))
                     Log.d("BadgeBleClient", "0x21 PrepareEnv status=${rsp21.status}")
                     if (rsp21.status != 0) error("0x21 PrepareEnv failed (status=${rsp21.status})")
                     if (uploadCancelRequested.get()) throw UploadCanceledException()
 
                     val extPayload = byteArrayOf(0x00, 0x00, 0x00, 0x00, 0x02, 0x01)
-                    val rsp27 = sendRcspAwaitRsp(RcspCodec.OP_DEVICE_EXTEND_PARAM, extPayload)
+                    val rsp27 = sendRcspAwaitRsp(session, RcspCodec.OP_DEVICE_EXTEND_PARAM, extPayload)
                     Log.d("BadgeBleClient", "0x27 ExtendParam status=${rsp27.status}")
                     if (rsp27.status != 0) error("0x27 ExtendParam failed (status=${rsp27.status})")
                     if (uploadCancelRequested.get()) throw UploadCanceledException()
@@ -584,111 +770,159 @@ class BadgeBleClient(private val context: Context) {
                     val wholeCrc = Crc16Xmodem.compute(aviBytes)
                     val tempName = "%08x.tmp".format(random.nextInt())
                     val startPayload = RcspCodec.buildStartTransferPayload(aviBytes.size, wholeCrc, tempName)
-                    val rsp1b = sendRcspAwaitRsp(RcspCodec.OP_START_LARGE_TRANSFER, startPayload)
+                    val rsp1b = sendRcspAwaitRsp(session, RcspCodec.OP_START_LARGE_TRANSFER, startPayload)
                     Log.d("BadgeBleClient", "0x1B StartLargeTransfer status=${rsp1b.status} tmp=$tempName")
                     if (rsp1b.status != 0) {
                         error("Badge rejected transfer (0x1B status=${rsp1b.status}) — badge memory may be full")
                     }
-                    val transferMtu = if (rsp1b.payload.size >= 2) {
+                    transferStarted = true
+
+                    val rawBadgeMtu = if (rsp1b.payload.size >= 2) {
                         ((rsp1b.payload[0].toInt() and 0xFF) shl 8) or (rsp1b.payload[1].toInt() and 0xFF)
                     } else 490
+                    val maxLinkChunk = (session.negotiatedMtu.get() - 16).coerceAtLeast(20)
+                    val transferMtu = rawBadgeMtu.coerceIn(20, maxLinkChunk)
 
-                    var bytesSent = 0
                     if (!uploadCancelRequested.get()) {
                         _uploadProgress.value = UploadProgress(remoteName, 0, aviBytes.size, "Uploading to badge...")
                     }
 
-                    while (!uploadCancelRequested.get()) {
-                        val pkt = nextRcspPacketOrCancel(15_000, cancelWake) ?: break
-                        if (!pkt.isCmd) continue
-                        when (pkt.op) {
-                            RcspCodec.OP_LARGE_TRANSFER_OP -> {
-                                val pull = RcspCodec.parsePullRequest(pkt.payload)
-                                    ?: error("Malformed 0x1D pull request")
-                                val start = pull.offset.toInt().coerceIn(0, aviBytes.size)
-                                val end = (start + pull.bufSize).coerceIn(start, aviBytes.size)
-                                val window = aviBytes.copyOfRange(start, end)
-                                var pos = 0
-                                var idx = 0
-                                while (pos < window.size && !uploadCancelRequested.get()) {
-                                    val chunkEnd = (pos + transferMtu).coerceAtMost(window.size)
-                                    val chunk = window.copyOfRange(pos, chunkEnd)
-                                    val body = if (hasCrc16) {
-                                        val crc = Crc16Xmodem.compute(chunk)
-                                        byteArrayOf(
-                                            (idx and 0xFF).toByte(),
-                                            ((crc ushr 8) and 0xFF).toByte(),
-                                            (crc and 0xFF).toByte()
-                                        ) + chunk
-                                    } else {
-                                        byteArrayOf((idx and 0xFF).toByte()) + chunk
+                    while (!uploadCancelRequested.get() && !session.closed) {
+                        when (val next = nextRcspPacketOrCancel(session, 15_000, cancelWake)) {
+                            TransferPacketResult.Canceled -> break
+                            TransferPacketResult.TimedOut -> error("Transfer timed out waiting for badge response")
+                            is TransferPacketResult.Packet -> {
+                                val pkt = next.pkt
+                                if (!pkt.isCmd) continue
+                                when (pkt.op) {
+                                    RcspCodec.OP_LARGE_TRANSFER_OP -> {
+                                        val pull = RcspCodec.parsePullRequest(pkt.payload)
+                                            ?: error("Malformed 0x1D pull request")
+                                        val offsetLong = pull.offset
+                                        val reqLen = pull.bufSize.coerceAtLeast(0).toLong()
+                                        if (offsetLong < 0L || offsetLong >= aviBytes.size.toLong() || reqLen == 0L) {
+                                            error("Invalid 0x1D pull range (offset=$offsetLong, len=${pull.bufSize}, size=${aviBytes.size})")
+                                        }
+                                        val start = offsetLong.toInt()
+                                        val end = minOf(aviBytes.size.toLong(), offsetLong + reqLen).toInt()
+                                        val window = aviBytes.copyOfRange(start, end)
+                                        var pos = 0
+                                        var idx = 0
+                                        while (pos < window.size && !uploadCancelRequested.get() && !session.closed) {
+                                            val chunkEnd = (pos + transferMtu).coerceAtMost(window.size)
+                                            val chunk = window.copyOfRange(pos, chunkEnd)
+                                            val body = if (hasCrc16) {
+                                                val crc = Crc16Xmodem.compute(chunk)
+                                                byteArrayOf(
+                                                    (idx and 0xFF).toByte(),
+                                                    ((crc ushr 8) and 0xFF).toByte(),
+                                                    (crc and 0xFF).toByte()
+                                                ) + chunk
+                                            } else {
+                                                byteArrayOf((idx and 0xFF).toByte()) + chunk
+                                            }
+                                            writeAe01(
+                                                session,
+                                                RcspCodec.packCmd(
+                                                    op = RcspCodec.OP_DATA,
+                                                    sn = nextSn(),
+                                                    data = body,
+                                                    hasRsp = false,
+                                                    xmOp = RcspCodec.OP_LARGE_TRANSFER_OP
+                                                )
+                                            )
+                                            delay(4)
+                                            idx++
+                                            pos = chunkEnd
+                                        }
+                                        if (uploadCancelRequested.get()) break
+                                        bytesSent = (bytesSent + window.size).coerceAtMost(aviBytes.size)
+                                        if (!uploadCancelRequested.get()) {
+                                            _uploadProgress.value = UploadProgress(
+                                                remoteName = remoteName,
+                                                sentBytes = bytesSent,
+                                                totalBytes = aviBytes.size,
+                                                stage = "Transferring ($bytesSent / ${aviBytes.size} B)"
+                                            )
+                                        }
                                     }
-                                    writeAe01(
-                                        RcspCodec.packCmd(
-                                            op = RcspCodec.OP_DATA,
-                                            sn = nextSn(),
-                                            data = body,
-                                            hasRsp = false,
-                                            xmOp = RcspCodec.OP_LARGE_TRANSFER_OP
+                                    RcspCodec.OP_LARGE_TRANSFER_GET_NAME -> {
+                                        if (uploadCancelRequested.get()) break
+                                        uploadCommitting.set(true)
+                                        _uploadProgress.value = UploadProgress(
+                                            remoteName = remoteName,
+                                            sentBytes = aviBytes.size,
+                                            totalBytes = aviBytes.size,
+                                            stage = "Committing $remoteName...",
+                                            isCancellable = false
                                         )
-                                    )
-                                    delay(4)
-                                    idx++
-                                    pos = chunkEnd
+                                        val nameData = RcspCodec.encodeRemoteName(remoteName)
+                                        writeAe01(session, RcspCodec.packRsp(RcspCodec.OP_LARGE_TRANSFER_GET_NAME, pkt.sn, 0x00, nameData))
+                                    }
+                                    RcspCodec.OP_STOP_LARGE_TRANSFER -> {
+                                        val reason = pkt.payload.firstOrNull()?.toInt()?.and(0xFF)
+                                        writeAe01(session, RcspCodec.packRsp(RcspCodec.OP_STOP_LARGE_TRANSFER, pkt.sn, 0x00))
+                                        if (reason == null) error("Malformed 0x1C stop packet (empty status)")
+                                        if (reason != 0) error("Badge stopped transfer (reason=0x%02X)".format(reason))
+                                        committed = true
+                                        break
+                                    }
                                 }
-                                if (uploadCancelRequested.get()) break
-                                bytesSent = (bytesSent + window.size).coerceAtMost(aviBytes.size)
-                                if (!uploadCancelRequested.get()) {
-                                    _uploadProgress.value = UploadProgress(
-                                        remoteName = remoteName,
-                                        sentBytes = bytesSent,
-                                        totalBytes = aviBytes.size,
-                                        stage = "Transferring ($bytesSent / ${aviBytes.size} B)"
-                                    )
-                                }
-                            }
-                            RcspCodec.OP_LARGE_TRANSFER_GET_NAME -> {
-                                if (uploadCancelRequested.get()) break
-                                uploadCommitting.set(true)
-                                _uploadProgress.value = UploadProgress(
-                                    remoteName = remoteName,
-                                    sentBytes = aviBytes.size,
-                                    totalBytes = aviBytes.size,
-                                    stage = "Committing $remoteName...",
-                                    isCancellable = false
-                                )
-                                val nameData = RcspCodec.encodeRemoteName(remoteName)
-                                writeAe01(RcspCodec.packRsp(RcspCodec.OP_LARGE_TRANSFER_GET_NAME, pkt.sn, 0x00, nameData))
-                            }
-                            RcspCodec.OP_STOP_LARGE_TRANSFER -> {
-                                val reason = pkt.payload.firstOrNull()?.toInt()?.and(0xFF) ?: 0
-                                writeAe01(RcspCodec.packRsp(RcspCodec.OP_STOP_LARGE_TRANSFER, pkt.sn, 0x00))
-                                if (reason != 0) error("Badge stopped transfer (reason=0x%02X)".format(reason))
-                                break
                             }
                         }
                     }
 
-                    if (uploadCancelRequested.get() && !uploadCommitting.get()) {
-                        abortLargeTransferOnBadge(current, remoteName, bytesSent, aviBytes.size)
-                        throw UploadCanceledException()
+                    if (!committed) {
+                        if (uploadCancelRequested.get()) {
+                            if (transferStarted && !uploadCommitting.get() && !session.closed) {
+                                abortLargeTransferOnBadge(session, current, remoteName, bytesSent, aviBytes.size)
+                            }
+                            throw UploadCanceledException()
+                        }
+                        if (session.closed || session !== activeSession) {
+                            error("Badge disconnected during transfer")
+                        }
+                        error("Transfer ended without completion confirmation")
                     }
 
                     delay(250)
-                    refreshConnectedState(current, expectFreeMemChange = true)
-                }.onFailure { err ->
+                    val refreshed = try {
+                        refreshConnectedState(session, current, expectFreeMemChange = true)
+                    } catch (ce: CancellationException) {
+                        if (ce !is TimeoutCancellationException) throw ce
+                        Log.w("BadgeBleClient", "Post-commit refresh timed out for $remoteName")
+                        current
+                    } catch (t: Throwable) {
+                        Log.w("BadgeBleClient", "Post-commit refresh failed for $remoteName: ${t.message}")
+                        current
+                    }
+                    Result.success(refreshed)
+                } catch (err: Throwable) {
+                    if (err !is UploadCanceledException &&
+                        transferStarted &&
+                        !committed &&
+                        !uploadCommitting.get() &&
+                        !session.closed &&
+                        session === activeSession
+                    ) {
+                        runCatching { abortLargeTransferOnBadge(session, current, remoteName, bytesSent, aviBytes.size) }
+                    }
+                    if (err is CancellationException && err !is TimeoutCancellationException) {
+                        throw err
+                    }
                     Log.e("BadgeBleClient", "uploadAvi failed: ${err.message}", err)
+                    Result.failure(err)
+                } finally {
+                    cancelSignal = null
+                    uploadCommitting.set(false)
+                    uploadCancelRequested.set(false)
+                    _uploadProgress.value = null
                 }
-            } finally {
-                cancelSignal = null
-                uploadCommitting.set(false)
-                uploadCancelRequested.set(false)
-                _uploadProgress.value = null
-            }
             }
         }
 
     private suspend fun abortLargeTransferOnBadge(
+        session: BleSession,
         current: ConnectionPhase.Connected,
         remoteName: String,
         sentBytes: Int,
@@ -702,29 +936,36 @@ class BadgeBleClient(private val context: Context) {
             isCancellable = false,
             isCanceling = true
         )
-        runCatching {
+        try {
             val cancelSn = nextSn()
-            writeAe01(RcspCodec.packCmd(RcspCodec.OP_CANCEL_LARGE_TRANSFER, cancelSn, ByteArray(0), hasRsp = true))
-            val deadline = System.currentTimeMillis() + 4_000
-            while (System.currentTimeMillis() < deadline) {
-                val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(100)
-                val pkt = nextRcspPacket(rem)
-                if (!pkt.isCmd && pkt.op == RcspCodec.OP_CANCEL_LARGE_TRANSFER && pkt.sn == cancelSn) {
-                    break
-                }
-                if (pkt.isCmd && (
-                        pkt.op == RcspCodec.OP_STOP_LARGE_TRANSFER ||
-                            pkt.op == RcspCodec.OP_STOP_FILE_BROWSE ||
-                            pkt.op == RcspCodec.OP_NOTIFY_FILE_CHANGE
-                        )
-                ) {
-                    writeAe01(RcspCodec.packRsp(pkt.op, pkt.sn, 0x00))
+            writeAe01(session, RcspCodec.packCmd(RcspCodec.OP_CANCEL_LARGE_TRANSFER, cancelSn, ByteArray(0), hasRsp = true))
+            withTimeoutOrNull(4_000) {
+                while (!session.closed && session === activeSession) {
+                    val raw = session.rxAe02Channel.receive()
+                    val pkt = RcspCodec.parsePacket(raw) ?: continue
+                    if (!pkt.isCmd && pkt.op == RcspCodec.OP_CANCEL_LARGE_TRANSFER && pkt.sn == cancelSn) {
+                        break
+                    }
+                    if (pkt.isCmd && (
+                            pkt.op == RcspCodec.OP_STOP_LARGE_TRANSFER ||
+                                pkt.op == RcspCodec.OP_STOP_FILE_BROWSE ||
+                                pkt.op == RcspCodec.OP_NOTIFY_FILE_CHANGE
+                            )
+                    ) {
+                        writeAe01(session, RcspCodec.packRsp(pkt.op, pkt.sn, 0x00))
+                    }
                 }
             }
+        } catch (ce: CancellationException) {
+            if (ce !is TimeoutCancellationException) throw ce
+        } catch (_: Throwable) {
         }
-        runCatching {
+        try {
             delay(250)
-            refreshConnectedState(current, expectFreeMemChange = false)
+            refreshConnectedState(session, current, expectFreeMemChange = false)
+        } catch (ce: CancellationException) {
+            if (ce !is TimeoutCancellationException) throw ce
+        } catch (_: Throwable) {
         }
     }
 
@@ -734,11 +975,13 @@ class BadgeBleClient(private val context: Context) {
     suspend fun deleteBadgeFiles(files: List<BadgeFile>): Result<ConnectionPhase.Connected> =
         withContext(Dispatchers.IO) {
             ioMutex.withLock {
+                val session = activeSession?.takeIf { !it.closed }
+                    ?: return@withLock Result.failure(IllegalStateException("Badge not connected"))
                 val current = _phase.value as? ConnectionPhase.Connected
                     ?: return@withLock Result.failure(IllegalStateException("Badge not connected"))
                 if (files.isEmpty()) return@withLock Result.success(current)
 
-                return@withLock runCatching {
+                return@withLock try {
                     files.forEachIndexed { idx, file ->
                         val payload = RcspCodec.buildDeleteFilePayload(
                             cluster = file.cluster,
@@ -746,63 +989,69 @@ class BadgeBleClient(private val context: Context) {
                             isFile = file.isFile,
                             isLast = (idx == files.lastIndex)
                         )
-                        val rsp = sendRcspAwaitRsp(RcspCodec.OP_DEL_DEV_FILE, payload)
+                        val rsp = sendRcspAwaitRsp(session, RcspCodec.OP_DEL_DEV_FILE, payload)
                         if (rsp.status != 0) error("0x1F delete failed on ${file.name} (status=${rsp.status})")
                         delay(120)
                     }
                     delay(300)
-                    refreshConnectedState(current, expectFreeMemChange = true)
+                    Result.success(refreshConnectedState(session, current, expectFreeMemChange = true))
+                } catch (ce: CancellationException) {
+                    if (ce !is TimeoutCancellationException) throw ce
+                    Result.failure(ce)
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
             }
         }
 
     fun disconnect() {
+        uploadCancelRequested.set(true)
+        cancelSignal?.complete(Unit)
+        closeActiveSession()
+        _phase.value = ConnectionPhase.Disconnected
         scope.launch {
             ioMutex.withLock {
-                disconnectInternal()
-                _phase.value = ConnectionPhase.Disconnected
+                if (activeSession == null) {
+                    snCounter.set(0)
+                    legacySerial.set(0)
+                }
             }
         }
     }
 
-    private fun disconnectInternal() {
-        runCatching {
-            gatt?.disconnect()
-            gatt?.close()
-        }
-        gatt = null
-        charAe01 = null
-        charAe02 = null
-        charFd02 = null
-        charBattery = null
-        latestBattery = null
-        snCounter.set(0)
-        legacySerial.set(0)
+    private fun closeActiveSession() {
+        val prev = activeSession
+        activeSession = null
+        prev?.close()
     }
 
-    private suspend fun receiveAuthPacket(timeoutMs: Long = 4_000L): ByteArray =
+    private fun ensureSessionActive(session: BleSession) {
+        if (session.closed || session !== activeSession || session.gatt == null) {
+            error("GATT disconnected")
+        }
+    }
+
+    private suspend fun receiveAuthPacket(session: BleSession, timeoutMs: Long = 4_000L): ByteArray =
         withTimeout(timeoutMs) {
-            while (true) {
-                val pkt = rxAe02Channel.receive()
+            while (!session.closed && session === activeSession) {
+                val pkt = session.rxAe02Channel.receive()
                 if (isRawRcspAuthPacket(pkt)) {
                     return@withTimeout pkt
                 }
-                // Discard delayed RCSP packets (e.g. 0x06 OP_AUTH_RESET response) arriving during auth
             }
-            @Suppress("UNREACHABLE_CODE")
-            error("unreachable")
+            error("Session closed")
         }
 
-    private suspend fun performRcspAuth() {
+    private suspend fun performRcspAuth(session: BleSession) {
         var lastErr: Throwable? = null
         for (attempt in 0..1) {
             if (attempt > 0) {
                 delay(120)
             }
             try {
-                performRcspAuthOnce()
+                performRcspAuthOnce(session)
                 return
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            } catch (e: TimeoutCancellationException) {
                 lastErr = e
             } catch (e: RcspAuthMismatchException) {
                 lastErr = e
@@ -811,13 +1060,11 @@ class BadgeBleClient(private val context: Context) {
         throw lastErr ?: error("RcspAuth failed")
     }
 
-    private suspend fun performRcspAuthOnce() {
-        // Step 1: 0x06 [01]
-        writeAe01(RcspCodec.packCmd(RcspCodec.OP_AUTH_RESET, nextSn(), byteArrayOf(0x01), hasRsp = true))
+    private suspend fun performRcspAuthOnce(session: BleSession) {
+        writeAe01(session, RcspCodec.packCmd(RcspCodec.OP_AUTH_RESET, nextSn(), byteArrayOf(0x01), hasRsp = true))
         delay(60)
-        drainAe02Async()
+        drainAe02Async(session)
 
-        // Step 2: Host challenge
         val myChal = ByteArray(17).also {
             it[0] = 0x00
             val rnd = ByteArray(16)
@@ -825,43 +1072,45 @@ class BadgeBleClient(private val context: Context) {
             System.arraycopy(rnd, 0, it, 1, 16)
         }
         val expectedBadgeEnc = RcspAuth.encryptChallenge(myChal)
-        writeAe01(myChal)
+        writeAe01(session, myChal)
 
-        // Step 3: Verify badge encrypted challenge (skipping any delayed 0x06 RCSP RSP)
-        val badgeReply = receiveAuthPacket()
+        val badgeReply = receiveAuthPacket(session)
         if (!badgeReply.contentEquals(expectedBadgeEnc)) {
             throw RcspAuthMismatchException("Badge RcspAuth challenge mismatch")
         }
 
-        // Step 4: Send 0x02pass
         val passBytes = byteArrayOf(0x02) + "pass".toByteArray(Charsets.US_ASCII)
-        writeAe01(passBytes)
+        writeAe01(session, passBytes)
 
-        // Step 5-6: Receive badge challenge & encrypt back
-        val badgeChal = receiveAuthPacket()
+        val badgeChal = receiveAuthPacket(session)
         if (badgeChal.size != 17 || badgeChal[0] != 0x00.toByte()) {
             throw RcspAuthMismatchException("Unexpected badge challenge packet")
         }
-        writeAe01(RcspAuth.encryptChallenge(badgeChal))
+        writeAe01(session, RcspAuth.encryptChallenge(badgeChal))
 
-        // Step 7: Receive badge 0x02pass
-        val finalPass = receiveAuthPacket()
+        val finalPass = receiveAuthPacket(session)
         if (!finalPass.contentEquals(passBytes)) {
             throw RcspAuthMismatchException("Badge rejected host auth response")
         }
     }
 
-    private suspend fun browseBagInternal(): List<BadgeFile> {
-        val root = browseDir(listOf(0))
+    private suspend fun browseBagInternal(session: BleSession): List<BadgeFile> {
+        val root = browseDir(session, listOf(0))
         val bagDir = root.firstOrNull { !it.isFile && it.name.equals("BAG", ignoreCase = true) }
-        val bagCluster = bagDir?.cluster ?: 2
-        return browseDir(listOf(0, bagCluster)).filter { it.isFile }
+            ?: throw MissingBagDirectoryException("Root storage does not contain a BAG directory")
+        return browseDir(session, listOf(0, bagDir.cluster)).filter { it.isFile }
     }
 
-    private suspend fun browseDir(pathClusters: List<Int>): List<BadgeFile> {
+    private suspend fun browseDir(session: BleSession, pathClusters: List<Int>): List<BadgeFile> {
         val all = mutableListOf<BadgeFile>()
+        val seenKeys = HashSet<String>()
         var startIdx = 1
-        while (true) {
+        var page = 0
+        val maxPages = 64
+        while (page < maxPages) {
+            page++
+            ensureSessionActive(session)
+            val sn = nextSn()
             val payload = RcspCodec.buildBrowsePayload(
                 pathClusters = pathClusters,
                 readNum = 10,
@@ -869,47 +1118,60 @@ class BadgeBleClient(private val context: Context) {
                 devHandler = 2,
                 type = 0
             )
-            writeAe01(RcspCodec.packCmd(RcspCodec.OP_START_FILE_BROWSE, nextSn(), payload, hasRsp = true))
+            writeAe01(session, RcspCodec.packCmd(RcspCodec.OP_START_FILE_BROWSE, sn, payload, hasRsp = true))
 
             val dataBuf = ByteArrayOutputStream()
             var isEnd = false
-            val deadline = System.currentTimeMillis() + 6_000
-            while (System.currentTimeMillis() < deadline) {
-                val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(100)
-                val pkt = nextRcspPacket(rem)
-                if (pkt.isCmd && pkt.op == RcspCodec.OP_DATA && pkt.xmOp == RcspCodec.OP_START_FILE_BROWSE) {
-                    dataBuf.write(pkt.payload)
-                } else if (pkt.isCmd && pkt.op == RcspCodec.OP_STOP_FILE_BROWSE) {
-                    val reason = pkt.payload.firstOrNull()?.toInt()?.and(0xFF) ?: 0
-                    writeAe01(RcspCodec.packRsp(RcspCodec.OP_STOP_FILE_BROWSE, pkt.sn, 0x00, byteArrayOf(0x01)))
-                    isEnd = (reason == 1)
-                    break
-                } else if (pkt.isCmd && pkt.op == RcspCodec.OP_NOTIFY_FILE_CHANGE) {
-                    writeAe01(RcspCodec.packRsp(pkt.op, pkt.sn, 0x00))
+            withTimeout(6_000) {
+                while (!session.closed && session === activeSession) {
+                    val raw = session.rxAe02Channel.receive()
+                    val pkt = RcspCodec.parsePacket(raw) ?: continue
+                    if (!pkt.isCmd && pkt.op == RcspCodec.OP_START_FILE_BROWSE && pkt.sn == sn && pkt.status != 0) {
+                        throw BrowseProtocolException("Badge rejected file browse (status=${pkt.status})")
+                    }
+                    if (pkt.isCmd && pkt.op == RcspCodec.OP_DATA && pkt.xmOp == RcspCodec.OP_START_FILE_BROWSE) {
+                        dataBuf.write(pkt.payload)
+                    } else if (pkt.isCmd && pkt.op == RcspCodec.OP_STOP_FILE_BROWSE) {
+                        val reason = pkt.payload.firstOrNull()?.toInt()?.and(0xFF) ?: 0
+                        writeAe01(session, RcspCodec.packRsp(RcspCodec.OP_STOP_FILE_BROWSE, pkt.sn, 0x00, byteArrayOf(0x01)))
+                        isEnd = (reason == 1)
+                        break
+                    } else if (pkt.isCmd && pkt.op == RcspCodec.OP_NOTIFY_FILE_CHANGE) {
+                        writeAe01(session, RcspCodec.packRsp(pkt.op, pkt.sn, 0x00))
+                    }
                 }
             }
             val parsed = RcspCodec.parseFileStructs(dataBuf.toByteArray())
-            all += parsed
-            if (isEnd || parsed.isEmpty()) break
+            val newlyAdded = parsed.filter { entry ->
+                seenKeys.add("${entry.isFile}:${entry.cluster}:${entry.fileNum}:${entry.name}")
+            }
+            all += newlyAdded
+            if (isEnd || parsed.isEmpty() || newlyAdded.isEmpty()) break
             startIdx += parsed.size
         }
         return all
     }
 
-    private suspend fun queryLegacyHardwareInfo(): BadgeHardwareInfo? {
-        val fd02 = charFd02 ?: return null
-        drainLegacyAsync()
+    private suspend fun queryLegacyHardwareInfo(session: BleSession): BadgeHardwareInfo? {
+        val fd02 = session.charFd02 ?: return null
+        drainLegacyAsync(session)
         val req = Legacy9eCodec.pack(
             cmd = Legacy9eCodec.CMD_BADGE_INFO_REQ,
             payload = byteArrayOf(0x01),
             serial = legacySerial.getAndIncrement()
         )
-        runCatching { writeChar(fd02, req, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) }.getOrNull()
-            ?: return null
+        try {
+            writeChar(session, fd02, req, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+        } catch (ce: CancellationException) {
+            if (ce !is TimeoutCancellationException) throw ce
+            return null
+        } catch (_: Throwable) {
+            return null
+        }
 
         return withTimeoutOrNull(2_000) {
-            while (true) {
-                val pkt = rxLegacyChannel.receive()
+            while (!session.closed && session === activeSession) {
+                val pkt = session.rxLegacyChannel.receive()
                 val frame = Legacy9eCodec.parse(pkt) ?: continue
                 if (frame.cmd == Legacy9eCodec.CMD_BADGE_INFO_RSP) {
                     val parsed = Legacy9eCodec.parseBadgeInfoSub1(frame.payload)
@@ -920,100 +1182,104 @@ class BadgeBleClient(private val context: Context) {
         }
     }
 
-    /** Sets badge file transfer mode (`0xDC [0x0C]`) and awaits `0xFF [0xDC, 0x00]` ACK before RCSP transfer. */
-    private suspend fun setSendFileTypeBadge(cancelWake: CompletableDeferred<Unit>) {
-        val fd02 = charFd02 ?: error("Legacy control channel (c2e6fd00) missing — cannot arm badge storage mode")
-        drainLegacyAsync()
+    private suspend fun setSendFileTypeBadge(session: BleSession, cancelWake: CompletableDeferred<Unit>) {
+        val fd02 = session.charFd02
+            ?: error("Legacy control channel (c2e6fd00) missing — cannot arm badge storage mode")
+        drainLegacyAsync(session)
+        val reqSerial = legacySerial.getAndIncrement() and 0x0F
         val req = Legacy9eCodec.pack(
             cmd = Legacy9eCodec.CMD_SET_SEND_FILE_TYPE,
             payload = byteArrayOf(Legacy9eCodec.FILE_TYPE_BADGE.toByte()),
-            serial = legacySerial.getAndIncrement(),
+            serial = reqSerial,
             needAck = true
         )
-        writeChar(fd02, req, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+        writeChar(session, fd02, req, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
 
         val status = withTimeoutOrNull(4_000) {
-            while (!cancelWake.isCompleted) {
+            while (!cancelWake.isCompleted && !session.closed && session === activeSession) {
                 val pkt = select<ByteArray?> {
-                    rxLegacyChannel.onReceive { it }
+                    session.rxLegacyChannel.onReceive { it }
                     cancelWake.onAwait { null }
                 } ?: return@withTimeoutOrNull null
                 val frame = Legacy9eCodec.parse(pkt) ?: continue
                 val ack = Legacy9eCodec.parseAckResponse(frame) ?: continue
-                if (ack.first == Legacy9eCodec.CMD_SET_SEND_FILE_TYPE) {
+                if (ack.first == Legacy9eCodec.CMD_SET_SEND_FILE_TYPE &&
+                    (frame.serial == reqSerial || frame.serial == 0)
+                ) {
                     return@withTimeoutOrNull ack.second
                 }
             }
             null
         }
         if (uploadCancelRequested.get() || cancelWake.isCompleted) throw UploadCanceledException()
+        if (session.closed || session !== activeSession) error("GATT disconnected")
         if (status == null) error("0xDC SetSendFileType ACK timed out")
         Log.d("BadgeBleClient", "0xDC SetSendFileType(BADGE) ACK status=$status")
         if (status != 0) error("0xDC SetSendFileType rejected by badge (status=$status)")
     }
 
-    private suspend fun sendRcspAwaitRsp(op: Int, payload: ByteArray): RcspPacket {
+    private suspend fun sendRcspAwaitRsp(session: BleSession, op: Int, payload: ByteArray): RcspPacket {
         val sn = nextSn()
-        writeAe01(RcspCodec.packCmd(op, sn, payload, hasRsp = true))
-        val deadline = System.currentTimeMillis() + 6_000
-        while (System.currentTimeMillis() < deadline) {
-            val pkt = nextRcspPacket((deadline - System.currentTimeMillis()).coerceAtLeast(100))
-            if (!pkt.isCmd && pkt.op == op && pkt.sn == sn) {
-                return pkt
-            }
-            if (pkt.isCmd && (
-                    pkt.op == RcspCodec.OP_STOP_FILE_BROWSE ||
-                        pkt.op == RcspCodec.OP_NOTIFY_FILE_CHANGE ||
-                        pkt.op == RcspCodec.OP_STOP_LARGE_TRANSFER
-                    )
-            ) {
-                writeAe01(RcspCodec.packRsp(pkt.op, pkt.sn, 0x00))
-            }
-        }
-        error("Timed out waiting for RCSP RSP op=0x%02X".format(op))
-    }
-
-    private suspend fun nextRcspPacket(timeoutMs: Long): RcspPacket {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (true) {
-            val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(50)
-            val raw = withTimeout(rem) { rxAe02Channel.receive() }
-            val parsed = RcspCodec.parsePacket(raw)
-            if (parsed != null) return parsed
-        }
-    }
-
-    private suspend fun nextRcspPacketOrCancel(timeoutMs: Long, cancelWake: CompletableDeferred<Unit>): RcspPacket? {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (!cancelWake.isCompleted) {
-            val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(50)
-            val raw = withTimeout(rem) {
-                select<ByteArray?> {
-                    rxAe02Channel.onReceive { it }
-                    cancelWake.onAwait { null }
+        writeAe01(session, RcspCodec.packCmd(op, sn, payload, hasRsp = true))
+        return withTimeout(6_000) {
+            while (!session.closed && session === activeSession) {
+                val raw = session.rxAe02Channel.receive()
+                val pkt = RcspCodec.parsePacket(raw) ?: continue
+                if (!pkt.isCmd && pkt.op == op && pkt.sn == sn) {
+                    return@withTimeout pkt
                 }
-            } ?: return null
-            val parsed = RcspCodec.parsePacket(raw)
-            if (parsed != null) return parsed
+                if (pkt.isCmd && (
+                        pkt.op == RcspCodec.OP_STOP_FILE_BROWSE ||
+                            pkt.op == RcspCodec.OP_NOTIFY_FILE_CHANGE ||
+                            pkt.op == RcspCodec.OP_STOP_LARGE_TRANSFER
+                        )
+                ) {
+                    writeAe01(session, RcspCodec.packRsp(pkt.op, pkt.sn, 0x00))
+                }
+            }
+            error("Session closed")
         }
-        return null
     }
 
-    private suspend fun writeAe01(data: ByteArray) {
-        val tx = charAe01 ?: error("AE01 unavailable")
-        writeChar(tx, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+    private suspend fun nextRcspPacketOrCancel(
+        session: BleSession,
+        timeoutMs: Long,
+        cancelWake: CompletableDeferred<Unit>
+    ): TransferPacketResult {
+        if (cancelWake.isCompleted || uploadCancelRequested.get()) return TransferPacketResult.Canceled
+        val result = withTimeoutOrNull(timeoutMs) {
+            while (!cancelWake.isCompleted && !session.closed && session === activeSession) {
+                val raw = select<ByteArray?> {
+                    session.rxAe02Channel.onReceive { it }
+                    cancelWake.onAwait { null }
+                } ?: return@withTimeoutOrNull TransferPacketResult.Canceled
+                val parsed = RcspCodec.parsePacket(raw) ?: continue
+                return@withTimeoutOrNull TransferPacketResult.Packet(parsed)
+            }
+            TransferPacketResult.Canceled
+        }
+        return result ?: TransferPacketResult.TimedOut
+    }
+
+    private suspend fun writeAe01(session: BleSession, data: ByteArray) {
+        ensureSessionActive(session)
+        val tx = session.charAe01 ?: error("AE01 unavailable")
+        writeChar(session, tx, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
     }
 
     private suspend fun writeChar(
+        session: BleSession,
         characteristic: BluetoothGattCharacteristic,
         data: ByteArray,
         writeType: Int
     ) {
-        val activeGatt = gatt ?: error("GATT disconnected")
         var lastCode = -1
+        var lastStatus: Int? = null
         for (attempt in 0 until 4) {
+            ensureSessionActive(session)
+            val activeGatt = session.gatt ?: error("GATT disconnected")
             val signal = CompletableDeferred<Int>()
-            writeSignal = signal
+            session.writeSignal = signal
             val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 lastCode = activeGatt.writeCharacteristic(characteristic, data, writeType)
                 lastCode == 0
@@ -1025,51 +1291,82 @@ class BadgeBleClient(private val context: Context) {
                     activeGatt.writeCharacteristic(characteristic)
                 }
             }
-            if (started) {
-                runCatching { withTimeout(2_500) { signal.await() } }
-                return
+            if (!started) {
+                if (session.writeSignal === signal) session.writeSignal = null
+                delay(20L * (attempt + 1))
+                continue
             }
+            val status = try {
+                withTimeout(2_500) { signal.await() }
+            } catch (ce: CancellationException) {
+                if (session.writeSignal === signal) session.writeSignal = null
+                throw ce
+            } finally {
+                if (session.writeSignal === signal) session.writeSignal = null
+            }
+            if (status == BluetoothGatt.GATT_SUCCESS) return
+            lastStatus = status
             delay(20L * (attempt + 1))
         }
-        error("BLE writeCharacteristic failed to start (code=$lastCode)")
+        if (lastStatus != null) {
+            error("BLE write failed (status=$lastStatus)")
+        } else {
+            error("BLE writeCharacteristic failed to start (code=$lastCode)")
+        }
     }
 
-    private suspend fun requestLegacyBatteryAwait(timeoutMs: Long) {
-        val fd02 = charFd02 ?: return
+    private suspend fun requestLegacyBatteryAwait(session: BleSession, timeoutMs: Long) {
+        val fd02 = session.charFd02 ?: return
         val signal = CompletableDeferred<BadgeBatteryInfo>()
-        batterySignal = signal
-        runCatching {
+        session.batterySignal = signal
+        try {
             val req = Legacy9eCodec.pack(
                 cmd = Legacy9eCodec.CMD_REQ_DATA,
                 payload = byteArrayOf(0xBF.toByte()),
                 serial = legacySerial.getAndIncrement()
             )
-            writeChar(fd02, req, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+            writeChar(session, fd02, req, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
             withTimeout(timeoutMs) { signal.await() }
+        } catch (ce: CancellationException) {
+            if (ce !is TimeoutCancellationException) throw ce
+        } catch (_: Throwable) {
+        } finally {
+            if (session.batterySignal === signal) session.batterySignal = null
         }
-        batterySignal = null
     }
 
-    private suspend fun readBatteryLevel(): Int? {
-        val activeGatt = gatt ?: return null
-        val battChar = charBattery ?: return null
+    private suspend fun readBatteryLevel(session: BleSession): Int? {
+        val activeGatt = session.gatt ?: return null
+        val battChar = session.charBattery ?: return null
         val signal = CompletableDeferred<ByteArray?>()
-        readSignal = signal
+        session.readSignal = signal
         val started = runCatching { activeGatt.readCharacteristic(battChar) }.getOrDefault(false)
-        if (!started) return null
-        val bytes = runCatching { withTimeout(1_500) { signal.await() } }.getOrNull() ?: return null
-        val raw = bytes.firstOrNull()?.toInt()?.and(0xFF) ?: return null
+        if (!started) {
+            if (session.readSignal === signal) session.readSignal = null
+            return null
+        }
+        val bytes = try {
+            withTimeout(1_500) { signal.await() }
+        } catch (ce: CancellationException) {
+            if (session.readSignal === signal) session.readSignal = null
+            if (ce !is TimeoutCancellationException) throw ce
+            return null
+        } finally {
+            if (session.readSignal === signal) session.readSignal = null
+        }
+        val raw = bytes?.firstOrNull()?.toInt()?.and(0xFF) ?: return null
         val pct = raw.coerceIn(0, 100)
-        updateBattery(BadgeBatteryInfo(status = latestBattery?.status ?: 0, percent = pct))
+        updateBattery(session, BadgeBatteryInfo(status = session.latestBattery?.status ?: 0, percent = pct))
         return pct
     }
 
-    private fun updateBattery(info: BadgeBatteryInfo) {
+    private fun updateBattery(session: BleSession, info: BadgeBatteryInfo) {
+        if (session.closed || session !== activeSession) return
         Log.d("BadgeBleClient", "Battery updated: ${info.percent}% (status=${info.status}, charging=${info.isCharging})")
-        latestBattery = info
-        batterySignal?.complete(info)
+        session.latestBattery = info
+        session.batterySignal?.complete(info)
         _phase.update { phase ->
-            if (phase is ConnectionPhase.Connected) {
+            if (session === activeSession && !session.closed && phase is ConnectionPhase.Connected) {
                 phase.copy(batteryPercent = info.percent, isCharging = info.isCharging)
             } else {
                 phase
@@ -1077,14 +1374,23 @@ class BadgeBleClient(private val context: Context) {
         }
     }
 
-    private suspend fun enableNotify(characteristic: BluetoothGattCharacteristic, cccdValue: ByteArray) {
-        val activeGatt = gatt ?: error("GATT disconnected")
+    private suspend fun enableNotify(
+        session: BleSession,
+        characteristic: BluetoothGattCharacteristic,
+        cccdValue: ByteArray,
+        required: Boolean
+    ) {
+        ensureSessionActive(session)
+        val activeGatt = session.gatt ?: error("GATT disconnected")
         if (!activeGatt.setCharacteristicNotification(characteristic, true)) {
-            error("setCharacteristicNotification failed")
+            error("setCharacteristicNotification failed for ${characteristic.uuid}")
         }
-        val cccd = characteristic.getDescriptor(RcspCodec.CCCD_UUID) ?: return
+        val cccd = characteristic.getDescriptor(RcspCodec.CCCD_UUID) ?: run {
+            if (required) error("Missing CCCD descriptor (0x2902) on ${characteristic.uuid}")
+            return
+        }
         val signal = CompletableDeferred<Int>()
-        descriptorSignal = signal
+        session.descriptorSignal = signal
         val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             activeGatt.writeDescriptor(cccd, cccdValue) == 0
         } else {
@@ -1094,16 +1400,30 @@ class BadgeBleClient(private val context: Context) {
                 activeGatt.writeDescriptor(cccd)
             }
         }
-        if (started) withTimeout(3_000) { signal.await() }
+        if (!started) {
+            if (session.descriptorSignal === signal) session.descriptorSignal = null
+            error("BLE writeDescriptor failed to start for ${characteristic.uuid}")
+        }
+        val status = try {
+            withTimeout(3_000) { signal.await() }
+        } catch (ce: CancellationException) {
+            if (session.descriptorSignal === signal) session.descriptorSignal = null
+            throw ce
+        } finally {
+            if (session.descriptorSignal === signal) session.descriptorSignal = null
+        }
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            error("BLE CCCD write failed for ${characteristic.uuid} (status=$status)")
+        }
     }
 
-    private fun drainAe02Async() {
-        while (rxAe02Channel.tryReceive().isSuccess) { /* clear stale frames */ }
+    private fun drainAe02Async(session: BleSession) {
+        while (session.rxAe02Channel.tryReceive().isSuccess) { /* clear stale frames */ }
     }
 
-    private suspend fun drainAndAckAe02Async() {
-        while (true) {
-            val raw = rxAe02Channel.tryReceive().getOrNull() ?: break
+    private suspend fun drainAndAckAe02Async(session: BleSession) {
+        while (!session.closed && session === activeSession) {
+            val raw = session.rxAe02Channel.tryReceive().getOrNull() ?: break
             val pkt = RcspCodec.parsePacket(raw) ?: continue
             if (pkt.isCmd && (
                     pkt.op == RcspCodec.OP_NOTIFY_FILE_CHANGE ||
@@ -1111,58 +1431,88 @@ class BadgeBleClient(private val context: Context) {
                         pkt.op == RcspCodec.OP_STOP_LARGE_TRANSFER
                     )
             ) {
-                runCatching { writeAe01(RcspCodec.packRsp(pkt.op, pkt.sn, 0x00)) }
+                try {
+                    writeAe01(session, RcspCodec.packRsp(pkt.op, pkt.sn, 0x00))
+                } catch (ce: CancellationException) {
+                    if (ce !is TimeoutCancellationException) throw ce
+                } catch (_: Throwable) {
+                }
             }
         }
     }
 
-    private fun drainLegacyAsync() {
-        while (rxLegacyChannel.tryReceive().isSuccess) { /* clear stale frames */ }
+    private fun drainLegacyAsync(session: BleSession) {
+        while (session.rxLegacyChannel.tryReceive().isSuccess) { /* clear stale frames */ }
     }
 
     private fun nextSn(): Int = snCounter.getAndIncrement() and 0xFF
 
-    private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (gatt !== this@BadgeBleClient.gatt) {
-                runCatching { gatt.close() }
-                return
+    private fun createGattCallback(session: BleSession): BluetoothGattCallback = object : BluetoothGattCallback() {
+        private fun isCurrent(gatt: BluetoothGatt): Boolean {
+            if (session.closed || session !== activeSession) {
+                if (gatt !== activeSession?.gatt) {
+                    runCatching { gatt.close() }
+                }
+                return false
             }
+            val currentGatt = session.gatt
+            if (currentGatt != null && gatt !== currentGatt) {
+                if (gatt !== activeSession?.gatt) {
+                    runCatching { gatt.close() }
+                }
+                return false
+            }
+            return true
+        }
+
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (!isCurrent(gatt)) return
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                connectSignal?.complete(Unit)
+                session.connectSignal.complete(Unit)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 val err = IllegalStateException("Disconnected (status=$status)")
-                connectSignal?.completeExceptionally(err)
-                servicesSignal?.completeExceptionally(err)
-                mtuSignal?.complete(23)
-                descriptorSignal?.complete(status)
-                writeSignal?.complete(status)
-                readSignal?.complete(null)
-                if (_phase.value is ConnectionPhase.Connected) {
-                    disconnectInternal()
-                    _phase.value = ConnectionPhase.Disconnected
+                session.connectSignal.completeExceptionally(err)
+                session.servicesSignal.completeExceptionally(err)
+                session.mtuSignal.complete(23)
+                session.descriptorSignal?.complete(status)
+                session.writeSignal?.complete(status)
+                session.readSignal?.complete(null)
+                if (session === activeSession) {
+                    val wasConnected = _phase.value is ConnectionPhase.Connected
+                    if (wasConnected) {
+                        uploadCancelRequested.set(true)
+                        cancelSignal?.complete(Unit)
+                        closeActiveSession()
+                        _phase.value = ConnectionPhase.Disconnected
+                    } else {
+                        session.close()
+                    }
                 }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            mtuSignal?.complete(mtu)
+            if (!isCurrent(gatt)) return
+            session.mtuSignal.complete(if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23)
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (!isCurrent(gatt)) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                servicesSignal?.complete(Unit)
+                session.servicesSignal.complete(Unit)
             } else {
-                servicesSignal?.completeExceptionally(IllegalStateException("Service discovery error $status"))
+                session.servicesSignal.completeExceptionally(IllegalStateException("Service discovery error $status"))
             }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            descriptorSignal?.complete(status)
+            if (!isCurrent(gatt)) return
+            session.descriptorSignal?.complete(status)
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            writeSignal?.complete(status)
+            if (!isCurrent(gatt)) return
+            session.writeSignal?.complete(status)
         }
 
         override fun onCharacteristicRead(
@@ -1171,8 +1521,9 @@ class BadgeBleClient(private val context: Context) {
             value: ByteArray,
             status: Int
         ) {
+            if (!isCurrent(gatt)) return
             Log.d("BadgeBleClient", "onCharRead(33+) ${characteristic.uuid} status=$status len=${value.size}")
-            readSignal?.complete(if (status == BluetoothGatt.GATT_SUCCESS) value else null)
+            session.readSignal?.complete(if (status == BluetoothGatt.GATT_SUCCESS) value else null)
         }
 
         @Deprecated("Deprecated in API 33")
@@ -1181,10 +1532,11 @@ class BadgeBleClient(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (!isCurrent(gatt)) return
             @Suppress("DEPRECATION")
             val value = if (status == BluetoothGatt.GATT_SUCCESS) characteristic.value?.copyOf() else null
             Log.d("BadgeBleClient", "onCharRead(<33) ${characteristic.uuid} status=$status len=${value?.size}")
-            readSignal?.complete(value)
+            session.readSignal?.complete(value)
         }
 
         override fun onCharacteristicChanged(
@@ -1192,11 +1544,13 @@ class BadgeBleClient(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
+            if (!isCurrent(gatt)) return
             handleNotify(characteristic, value)
         }
 
         @Deprecated("Deprecated in API 33")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            if (!isCurrent(gatt)) return
             @Suppress("DEPRECATION")
             val value = characteristic.value ?: return
             handleNotify(characteristic, value.copyOf())
@@ -1204,7 +1558,7 @@ class BadgeBleClient(private val context: Context) {
 
         private fun handleNotify(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
             when (characteristic.uuid) {
-                RcspCodec.CHAR_RCSP_RX -> rxAe02Channel.trySend(value)
+                RcspCodec.CHAR_RCSP_RX -> session.rxAe02Channel.trySend(value)
                 Legacy9eCodec.CHAR_LEGACY_RX1,
                 Legacy9eCodec.CHAR_LEGACY_RX2 -> {
                     val frame = Legacy9eCodec.parse(value)
@@ -1212,15 +1566,18 @@ class BadgeBleClient(private val context: Context) {
                         val hex = frame.payload.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
                         Log.d("BadgeBleClient", "Legacy RX cmd=0x%02X len=%d data=%s".format(frame.cmd, frame.payload.size, hex))
                         if (frame.cmd == Legacy9eCodec.CMD_BATTERY) {
-                            Legacy9eCodec.parseBattery(frame.payload)?.let(::updateBattery)
+                            Legacy9eCodec.parseBattery(frame.payload)?.let { updateBattery(session, it) }
                         }
                     }
-                    rxLegacyChannel.trySend(value)
+                    session.rxLegacyChannel.trySend(value)
                 }
                 Legacy9eCodec.CHAR_BATTERY_LEVEL -> {
                     val raw = value.firstOrNull()?.toInt()?.and(0xFF) ?: return
                     Log.d("BadgeBleClient", "Battery NTF (2A19): $raw%")
-                    updateBattery(BadgeBatteryInfo(status = latestBattery?.status ?: 0, percent = raw.coerceIn(0, 100)))
+                    updateBattery(
+                        session,
+                        BadgeBatteryInfo(status = session.latestBattery?.status ?: 0, percent = raw.coerceIn(0, 100))
+                    )
                 }
             }
         }

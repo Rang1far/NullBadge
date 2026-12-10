@@ -125,7 +125,7 @@ object RcspCodec {
         val flags = raw[3].toInt() and 0xFF
         val op = raw[4].toInt() and 0xFF
         val paramLen = ((raw[5].toInt() and 0xFF) shl 8) or (raw[6].toInt() and 0xFF)
-        if (raw.size < 8 + paramLen) return null
+        if (raw.size != 8 + paramLen) return null
         val pblock = raw.copyOfRange(7, 7 + paramLen)
         val isCmd = (flags and 0x80) != 0
         val needsRsp = (flags and 0x40) != 0
@@ -133,7 +133,8 @@ object RcspCodec {
         return if (isCmd) {
             if (pblock.isEmpty()) return null
             val sn = pblock[0].toInt() and 0xFF
-            if (op == OP_DATA && pblock.size >= 2) {
+            if (op == OP_DATA) {
+                if (pblock.size < 2) return null
                 RcspPacket(
                     isCmd = true,
                     needsRsp = needsRsp,

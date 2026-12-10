@@ -140,18 +140,21 @@ internal object FastAudioExtractor {
             var srcChannels = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             } else 1
+            if (srcSampleRate <= 0 || srcChannels <= 0) return null
             var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(trackFormat, null, null, 0)
-                start()
-            }
+            val createdCodec = MediaCodec.createDecoderByType(mime)
+            codec = createdCodec
+            createdCodec.configure(trackFormat, null, null, 0)
+            createdCodec.start()
 
             val startUs = effectiveStartMs * 1000L
             val endUs = effectiveEndMs * 1000L
             val feedLimitUs = endUs + 250_000L
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
+            val assembledPcm = ByteArrayOutputStream(targetSampleCount.coerceAtMost(480_000) * 2)
+            var totalEmittedSamples = 0
             var resampler = Pcm16kMonoResampler(srcSampleRate, srcChannels, targetSampleCount)
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
@@ -159,7 +162,7 @@ internal object FastAudioExtractor {
             var lastProgressMs = System.currentTimeMillis()
             var hasAnyAudio = false
 
-            while (!outputDone && resampler.emittedSamples < targetSampleCount) {
+            while (!outputDone && (totalEmittedSamples + resampler.emittedSamples) < targetSampleCount) {
                 if (!isActiveCheck()) throw CancellationException("Audio extract cancelled")
 
                 if (!inputDone) {
@@ -206,13 +209,18 @@ internal object FastAudioExtractor {
                             outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                         } else AudioFormat.ENCODING_PCM_16BIT
 
-                        if (!hasAnyAudio && (newRate != srcSampleRate || newCh != srcChannels)) {
+                        if (newRate <= 0 || newCh <= 0) return null
+                        if (newRate != srcSampleRate || newCh != srcChannels) {
+                            if (resampler.emittedSamples > 0) {
+                                val seg = resampler.finishBytes()
+                                assembledPcm.write(seg)
+                                totalEmittedSamples += seg.size / 2
+                            }
                             srcSampleRate = newRate
                             srcChannels = newCh
-                            resampler = Pcm16kMonoResampler(srcSampleRate, srcChannels, targetSampleCount)
+                            val remaining = (targetSampleCount - totalEmittedSamples).coerceAtLeast(0)
+                            resampler = Pcm16kMonoResampler(srcSampleRate, srcChannels, remaining)
                         }
-                        srcSampleRate = newRate
-                        srcChannels = newCh
                         pcmEncoding = newEnc
                     }
                     outIdx >= 0 -> {
@@ -222,10 +230,12 @@ internal object FastAudioExtractor {
                         }
                         if (bufferInfo.size > 0) {
                             val outBuf = codec.getOutputBuffer(outIdx)
-                            if (outBuf != null) {
+                            val shorts = if (outBuf != null) {
                                 outBuf.position(bufferInfo.offset)
                                 outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                val shorts = decodeBufferToShorts(outBuf, bufferInfo.size, pcmEncoding)
+                                decodeBufferToShorts(outBuf, bufferInfo.size, pcmEncoding)
+                            } else null
+                            if (shorts != null) {
                                 val safeChannels = srcChannels.coerceAtLeast(1)
                                 val totalFrames = shorts.size / safeChannels
                                 val ptsUs = bufferInfo.presentationTimeUs
@@ -233,6 +243,20 @@ internal object FastAudioExtractor {
                                 val bufEndUs = ptsUs + durUs
 
                                 if (bufEndUs > startUs && ptsUs <= endUs && totalFrames > 0) {
+                                    if (!hasAnyAudio && ptsUs > startUs + 20_000L) {
+                                        val leadSamples = (((ptsUs - startUs) * Pcm16kMonoResampler.TARGET_SAMPLE_RATE) / 1_000_000L)
+                                            .toInt()
+                                            .coerceIn(0, (targetSampleCount - totalEmittedSamples).coerceAtLeast(0))
+                                        if (leadSamples > 0) {
+                                            assembledPcm.write(ByteArray(leadSamples * 2))
+                                            totalEmittedSamples += leadSamples
+                                            resampler = Pcm16kMonoResampler(
+                                                srcSampleRate,
+                                                srcChannels,
+                                                (targetSampleCount - totalEmittedSamples).coerceAtLeast(0)
+                                            )
+                                        }
+                                    }
                                     val skipFrames = if (ptsUs < startUs) {
                                         (((startUs - ptsUs) * srcSampleRate) / 1_000_000L)
                                             .toInt()
@@ -260,8 +284,13 @@ internal object FastAudioExtractor {
                 }
             }
 
-            if (!hasAnyAudio || resampler.emittedSamples == 0) return null
-            return resampler.finishBytes()
+            if (resampler.emittedSamples > 0) {
+                val tail = resampler.finishBytes()
+                assembledPcm.write(tail)
+                totalEmittedSamples += tail.size / 2
+            }
+            if (!hasAnyAudio || totalEmittedSamples == 0) return null
+            return assembledPcm.toByteArray()
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             return null
@@ -281,7 +310,7 @@ internal object FastAudioExtractor {
         }
     }
 
-    private fun decodeBufferToShorts(buf: ByteBuffer, byteSize: Int, pcmEncoding: Int): ShortArray {
+    private fun decodeBufferToShorts(buf: ByteBuffer, byteSize: Int, pcmEncoding: Int): ShortArray? {
         val dup = buf.slice().order(ByteOrder.LITTLE_ENDIAN)
         return when (pcmEncoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> {
@@ -301,11 +330,12 @@ internal object FastAudioExtractor {
                 }
                 out
             }
-            else -> {
+            AudioFormat.ENCODING_PCM_16BIT -> {
                 val count = byteSize / 2
                 val sBuf = dup.asShortBuffer()
                 ShortArray(count).also { sBuf.get(it) }
             }
+            else -> null
         }
     }
 }

@@ -1,11 +1,14 @@
 package org.nullbadge.app.ui.screens
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Typeface as AndroidTypeface
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.net.Uri
+import android.util.LruCache
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -64,6 +67,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -81,6 +85,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -98,6 +103,7 @@ import org.nullbadge.app.media.SizeEstimate
 import org.nullbadge.app.media.SlideFraming
 import org.nullbadge.app.media.TextStyleMode
 import org.nullbadge.app.media.VideoPreviewData
+import org.nullbadge.app.media.computeMarqueeTimeline
 import org.nullbadge.app.media.computeSlideshowCadence
 import org.nullbadge.app.protocol.BadgeFile
 import org.nullbadge.app.ui.CreatorSheetMode
@@ -356,6 +362,12 @@ fun SettingsSheet(
     }
 }
 
+private data class SlideDraft(
+    val uri: Uri,
+    val bitmap: Bitmap?,
+    val framing: SlideFraming
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun MediaCreatorSheet(
@@ -413,11 +425,12 @@ fun MediaCreatorSheet(
     var trimEndMs by remember { mutableLongStateOf(5000L) }
     var stillBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isAnimatedGif by remember(mode) { mutableStateOf(false) }
-    val slideBitmaps = remember(mode) { mutableStateListOf<Bitmap>() }
-    val slideFramings = remember(mode) {
-        mutableStateListOf<SlideFraming>().apply {
+    val slideDrafts = remember(mode) {
+        mutableStateListOf<SlideDraft>().apply {
             if (mode is CreatorSheetMode.Slideshow) {
-                repeat(mode.uris.size) { add(SlideFraming(initialConfig.fitMode)) }
+                mode.uris.forEach { uri ->
+                    add(SlideDraft(uri = uri, bitmap = null, framing = SlideFraming(initialConfig.fitMode)))
+                }
             }
         }
     }
@@ -425,33 +438,50 @@ fun MediaCreatorSheet(
     var sizeEstimate by remember { mutableStateOf<SizeEstimate?>(null) }
     var renderedPreview by remember { mutableStateOf<RenderedPreview?>(null) }
     var previewRenderFraction by remember { mutableStateOf<Float?>(null) }
+    var mediaLoadError by remember(mode) { mutableStateOf<String?>(null) }
     var showFreeSpaceModal by remember { mutableStateOf(false) }
     var showFramingStudio by remember { mutableStateOf(false) }
 
     fun clearRenderedPreview() {
-        renderedPreview?.frames?.forEach { if (!it.isRecycled) it.recycle() }
         renderedPreview = null
     }
 
     LaunchedEffect(mode) {
-        if (mode is CreatorSheetMode.VideoOrImage && mode.isVideo) {
-            val data = MediaConverter.loadVideoMetadataAndThumbnails(context, mode.uris.first(), 8)
-            videoPreview = data
-            trimStartMs = 0L
-            trimEndMs = min(data.durationMs, 15_000L)
-        } else if (mode is CreatorSheetMode.VideoOrImage) {
-            isAnimatedGif = MediaConverter.isGifUri(context, mode.uris.first())
-            stillBitmap = MediaConverter.loadStillPreview(context, mode.uris.first())
-        } else if (mode is CreatorSheetMode.Slideshow && mode.uris.isNotEmpty()) {
-            slideBitmaps.clear()
-            mode.uris.forEach { uri ->
-                MediaConverter.loadStillPreview(context, uri)?.let { slideBitmaps += it }
+        mediaLoadError = null
+        try {
+            if (mode is CreatorSheetMode.VideoOrImage && mode.isVideo) {
+                val data = MediaConverter.loadVideoMetadataAndThumbnails(context, mode.uris.first(), 8)
+                videoPreview = data
+                trimStartMs = 0L
+                trimEndMs = min(data.durationMs, 15_000L)
+            } else if (mode is CreatorSheetMode.VideoOrImage) {
+                isAnimatedGif = MediaConverter.isGifUri(context, mode.uris.first())
+                val bmp = MediaConverter.loadStillPreview(context, mode.uris.first())
+                if (bmp == null) {
+                    mediaLoadError = "Could not decode selected image"
+                } else {
+                    stillBitmap = bmp
+                }
+            } else if (mode is CreatorSheetMode.Slideshow && mode.uris.isNotEmpty()) {
+                var failedCount = 0
+                mode.uris.forEachIndexed { idx, uri ->
+                    val bmp = MediaConverter.loadStillPreview(context, uri)
+                    if (bmp == null) failedCount++
+                    if (idx in slideDrafts.indices) {
+                        slideDrafts[idx] = slideDrafts[idx].copy(bitmap = bmp)
+                    }
+                }
+                if (failedCount == mode.uris.size) {
+                    mediaLoadError = "Could not decode selected slide images"
+                } else if (failedCount > 0) {
+                    mediaLoadError = "$failedCount slide(s) failed to decode"
+                }
+                selectedSlideIndex = 0
             }
-            if (slideFramings.size != slideBitmaps.size) {
-                slideFramings.clear()
-                repeat(slideBitmaps.size) { slideFramings += SlideFraming(fitMode) }
-            }
-            selectedSlideIndex = 0
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            mediaLoadError = "Could not load media: ${t.message ?: "unsupported file"}"
         }
     }
 
@@ -460,7 +490,7 @@ fun MediaCreatorSheet(
             clearRenderedPreview()
             videoPreview?.thumbnails?.forEach { if (!it.isRecycled) it.recycle() }
             stillBitmap?.let { if (!it.isRecycled) it.recycle() }
-            slideBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            slideDrafts.forEach { draft -> draft.bitmap?.let { if (!it.isRecycled) it.recycle() } }
         }
     }
 
@@ -470,12 +500,14 @@ fun MediaCreatorSheet(
     val isSlideshowMode = mode is CreatorSheetMode.Slideshow
     val isGifMode = mode is CreatorSheetMode.VideoOrImage && !isVideoMode && isAnimatedGif
     val isStaticPicture = mode is CreatorSheetMode.VideoOrImage && !isVideoMode && !isAnimatedGif
+    val slideFramings = slideDrafts.map { it.framing }
+    val slideBitmaps = slideDrafts.map { it.bitmap }
     val activeSlideFraming = if (isSlideshowMode) {
-        slideFramings.getOrElse(selectedSlideIndex) { SlideFraming(fitMode, zoom, panX, panY) }
+        slideDrafts.getOrNull(selectedSlideIndex)?.framing ?: SlideFraming(fitMode, zoom, panX, panY)
     } else {
         SlideFraming(fitMode, zoom, panX, panY)
     }
-    val slideFramingSnapshot = slideFramings.toList()
+    val slideFramingSnapshot = slideFramings
 
     val finalConfig = initialConfig.copy(
         fps = fps,
@@ -549,6 +581,7 @@ fun MediaCreatorSheet(
                         interactive = false,
                         circleOnly = true,
                         showPlayButton = true,
+                        onError = { msg -> mediaLoadError = msg },
                         modifier = Modifier.size(188.dp)
                     )
                 } else {
@@ -572,7 +605,7 @@ fun MediaCreatorSheet(
                 }
 
                 if (renderedPreview == null) {
-                    if (isSlideshowMode && slideBitmaps.size > 1) {
+                    if (isSlideshowMode && slideDrafts.size > 1) {
                         SlideThumbStrip(
                             bitmaps = slideBitmaps,
                             framings = slideFramings,
@@ -586,8 +619,8 @@ fun MediaCreatorSheet(
                             val trimSec = ((trimEndMs - trimStartMs) / 1000f).coerceAtLeast(0.5f)
                             "$fitShort • %.1f× • %.1fs clip".format(activeSlideFraming.zoom, trimSec)
                         }
-                        isSlideshowMode && slideBitmaps.isNotEmpty() -> {
-                            "Slide ${selectedSlideIndex + 1}/${slideBitmaps.size} • $fitShort • %.1f×".format(activeSlideFraming.zoom)
+                        isSlideshowMode && slideDrafts.isNotEmpty() -> {
+                            "Slide ${selectedSlideIndex + 1}/${slideDrafts.size} • $fitShort • %.1f×".format(activeSlideFraming.zoom)
                         }
                         else -> "$fitShort • %.1f×".format(activeSlideFraming.zoom)
                     }
@@ -635,7 +668,8 @@ fun MediaCreatorSheet(
                                 if (isBusy) return@Surface
                                 scope.launch {
                                     previewRenderFraction = 0.05f
-                                    runCatching {
+                                    mediaLoadError = null
+                                    try {
                                         val encoded = when (mode) {
                                             is CreatorSheetMode.VideoOrImage -> {
                                                 if (mode.isVideo) {
@@ -664,15 +698,17 @@ fun MediaCreatorSheet(
                                             estimatedBytes = preview.aviSizeBytes,
                                             estimatedKb = preview.aviSizeKb,
                                             estimatedFlashClusterKb = preview.flashClusterKb,
-                                            frameCount = preview.frames.size,
+                                            frameCount = preview.frameCount,
                                             isSampled = true
                                         )
-                                        preview
-                                    }.onSuccess { prev ->
-                                        renderedPreview = prev
+                                        renderedPreview = preview
                                         previewRenderFraction = null
-                                    }.onFailure {
+                                    } catch (ce: CancellationException) {
                                         previewRenderFraction = null
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        previewRenderFraction = null
+                                        mediaLoadError = "Preview render failed: ${t.message ?: "unknown error"}"
                                     }
                                 }
                             }
@@ -694,6 +730,21 @@ fun MediaCreatorSheet(
                                 )
                             }
                         }
+                    }
+                }
+                mediaLoadError?.let { err ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = NullPalette.Surface2,
+                        border = BorderStroke(1.dp, NullPalette.Destructive.copy(alpha = 0.65f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NullPalette.Destructive,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                        )
                     }
                 }
             }
@@ -825,18 +876,24 @@ fun MediaCreatorSheet(
                 if (renderedPreview != null) return@LaunchedEffect
                 if (isVideoMode && videoPreview == null) return@LaunchedEffect
                 delay(120)
-                sizeEstimate = when (mode) {
-                    is CreatorSheetMode.VideoOrImage -> {
-                        if (mode.isVideo) {
-                            MediaConverter.estimateVideoSize(context, mode.uris.first(), finalConfig, trimStartMs, trimEndMs)
-                        } else {
-                            MediaConverter.estimateStillOrGifSize(context, mode.uris.first(), finalConfig)
+                sizeEstimate = try {
+                    when (mode) {
+                        is CreatorSheetMode.VideoOrImage -> {
+                            if (mode.isVideo) {
+                                MediaConverter.estimateVideoSize(context, mode.uris.first(), finalConfig, trimStartMs, trimEndMs)
+                            } else {
+                                MediaConverter.estimateStillOrGifSize(context, mode.uris.first(), finalConfig)
+                            }
                         }
+                        is CreatorSheetMode.Slideshow -> {
+                            MediaConverter.estimateSlideshowSize(context, mode.uris, secondsPerSlide, finalConfig, slideFramingSnapshot)
+                        }
+                        else -> null
                     }
-                    is CreatorSheetMode.Slideshow -> {
-                        MediaConverter.estimateSlideshowSize(context, mode.uris, secondsPerSlide, finalConfig, slideFramingSnapshot)
-                    }
-                    else -> null
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
                 }
             }
 
@@ -929,12 +986,15 @@ fun MediaCreatorSheet(
                 showFramingStudio = false
             },
             onDismiss = { showFramingStudio = false },
-            slideBitmaps = if (isSlideshowMode) slideBitmaps.toList() else emptyList(),
+            slideBitmaps = if (isSlideshowMode) slideBitmaps else emptyList(),
             initialSlideIndex = selectedSlideIndex,
             initialSlideFramings = slideFramingSnapshot,
             onApplySlides = if (isSlideshowMode) { updatedFramings, activeIdx ->
-                slideFramings.clear()
-                slideFramings.addAll(updatedFramings)
+                updatedFramings.forEachIndexed { idx, framing ->
+                    if (idx in slideDrafts.indices) {
+                        slideDrafts[idx] = slideDrafts[idx].copy(framing = framing)
+                    }
+                }
                 selectedSlideIndex = activeIdx
                 showFramingStudio = false
             } else null,
@@ -975,12 +1035,28 @@ private fun RenderedPreviewPlayer(
     var frameIndex by remember(preview) { mutableIntStateOf(0) }
     var isMuted by remember(preview) { mutableStateOf(false) }
     val intervalMs = (1000L / preview.fps.coerceIn(1, 60)).coerceAtLeast(16L)
+    val decodeCache = remember(preview) { LruCache<Int, Bitmap>(4) }
 
     LaunchedEffect(preview) {
-        if (preview.frames.size <= 1) return@LaunchedEffect
+        if (preview.frameJpegs.size <= 1) return@LaunchedEffect
         while (true) {
             delay(intervalMs)
-            frameIndex = (frameIndex + 1) % preview.frames.size
+            frameIndex = (frameIndex + 1) % preview.frameJpegs.size
+        }
+    }
+
+    val currentBmp by produceState<Bitmap?>(initialValue = decodeCache.get(frameIndex), key1 = preview, key2 = frameIndex) {
+        decodeCache.get(frameIndex)?.let {
+            value = it
+            return@produceState
+        }
+        val jpg = preview.frameJpegs.getOrNull(frameIndex) ?: return@produceState
+        val decoded = withContext(Dispatchers.Default) {
+            BitmapFactory.decodeByteArray(jpg, 0, jpg.size)
+        }
+        if (decoded != null) {
+            decodeCache.put(frameIndex, decoded)
+            value = decoded
         }
     }
 
@@ -1024,6 +1100,10 @@ private fun RenderedPreviewPlayer(
                     if (toWrite > 0) {
                         val written = track.write(pcm, offset, toWrite)
                         if (written < 0) break
+                        if (written == 0) {
+                            delay(10)
+                            continue
+                        }
                         offset += written
                     }
                     if (offset >= pcm.size) {
@@ -1049,10 +1129,10 @@ private fun RenderedPreviewPlayer(
                 .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
-            val currentBmp = preview.frames.getOrNull(frameIndex)
-            if (currentBmp != null && !currentBmp.isRecycled) {
+            val bmp = currentBmp
+            if (bmp != null && !bmp.isRecycled) {
                 Image(
-                    bitmap = currentBmp.asImageBitmap(),
+                    bitmap = bmp.asImageBitmap(),
                     contentDescription = "Rendered badge preview",
                     contentScale = ContentScale.FillBounds,
                     modifier = Modifier.fillMaxSize()
@@ -1135,12 +1215,22 @@ fun TextCreatorSheet(
     val isBusy = encodeFraction != null
     val cfg = initialConfig.copy(boostContrast = false)
 
+    val marqueeTimeline = remember(text, textSizePx, speedPx, cfg.fps, cfg.width, staticCentered) {
+        val measurePaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            textSize = textSizePx.coerceIn(36f, 180f)
+            typeface = AndroidTypeface.create(AndroidTypeface.MONOSPACE, AndroidTypeface.BOLD)
+            letterSpacing = 0.04f
+        }
+        val measuredWidth = measurePaint.measureText(text.ifBlank { "NULLBADGE" })
+        computeMarqueeTimeline(measuredWidth, cfg.width, speedPx, cfg.fps, staticCentered)
+    }
+
     val infiniteTransition = rememberInfiniteTransition(label = "marqueePreview")
     val animPhase by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = LinearEasing),
+            animation = tween(durationMillis = marqueeTimeline.cycleDurationMs, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "marqueePhase"
@@ -1188,7 +1278,7 @@ fun TextCreatorSheet(
                         val x = if (staticCentered) {
                             (size.width - tw) / 2f
                         } else {
-                            size.width - (animPhase * (size.width + tw + 24f))
+                            size.width - (animPhase * marqueeTimeline.totalTravelPx * scaleFactor)
                         }
                         drawContext.canvas.nativeCanvas.drawText(clean, x, y, paint)
                         drawCircle(

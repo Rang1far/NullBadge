@@ -117,7 +117,7 @@ fun FramingStudioDialog(
         endMs: Long
     ) -> Unit,
     onDismiss: () -> Unit,
-    slideBitmaps: List<Bitmap> = emptyList(),
+    slideBitmaps: List<Bitmap?> = emptyList(),
     initialSlideIndex: Int = 0,
     initialSlideFramings: List<SlideFraming> = emptyList(),
     onApplySlides: ((slideFramings: List<SlideFraming>, selectedSlideIndex: Int) -> Unit)? = null,
@@ -553,22 +553,38 @@ internal fun VideoViewportSurface(
     circleOnly: Boolean,
     showPlayButton: Boolean,
     modifier: Modifier = Modifier,
+    onError: (String) -> Unit = {},
     onTransformChange: (Float, Float, Float) -> Unit = { _, _, _ -> }
 ) {
-    var isPlaying by remember { mutableStateOf(true) }
-    var isMuted by remember { mutableStateOf(false) }
-    var player by remember { mutableStateOf<MediaPlayer?>(null) }
-    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
-    var mediaVideoSize by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var isPlaying by remember(uri) { mutableStateOf(true) }
+    var isMuted by remember(uri) { mutableStateOf(false) }
+    var player by remember(uri) { mutableStateOf<MediaPlayer?>(null) }
+    var previewSurface by remember(uri) { mutableStateOf<Surface?>(null) }
+    var textureViewRef by remember(uri) { mutableStateOf<TextureView?>(null) }
+    var mediaVideoSize by remember(uri) { mutableStateOf<Pair<Int, Int>?>(null) }
+    var playbackError by remember(uri) { mutableStateOf<String?>(null) }
 
     val curFit by rememberUpdatedState(fitMode)
     val curZoom by rememberUpdatedState(zoom)
     val curPanX by rememberUpdatedState(panX)
     val curPanY by rememberUpdatedState(panY)
+    val curStartMs by rememberUpdatedState(startMs)
+    val curPlaying by rememberUpdatedState(isPlaying && !externalPause)
+    val curMuted by rememberUpdatedState(isMuted)
+    val curSeekPreviewMs by rememberUpdatedState(seekPreviewMs)
     val curPreview by rememberUpdatedState(previewData)
     val curMediaSize by rememberUpdatedState(mediaVideoSize)
+    val curOnError by rememberUpdatedState(onError)
     val curOnTransform by rememberUpdatedState(onTransformChange)
     val effectivePlaying = isPlaying && !externalPause
+
+    fun releaseActivePlayer() {
+        runCatching { player?.setSurface(null) }
+        runCatching { player?.release() }
+        player = null
+        runCatching { previewSurface?.release() }
+        previewSurface = null
+    }
 
     fun applyTransformMatrix(tv: TextureView, vw: Int, vh: Int, mode: FitMode, z: Float, px: Float, py: Float) {
         if (tv.width == 0 || tv.height == 0 || vw <= 0 || vh <= 0) return
@@ -647,8 +663,7 @@ internal fun VideoViewportSurface(
 
     DisposableEffect(uri) {
         onDispose {
-            runCatching { player?.release() }
-            player = null
+            releaseActivePlayer()
         }
     }
 
@@ -690,28 +705,62 @@ internal fun VideoViewportSurface(
                     textureViewRef = tv
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                            val mp = MediaPlayer().apply {
-                                setAudioAttributes(
-                                    AudioAttributes.Builder()
-                                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                                        .build()
-                                )
-                                setDataSource(ctx, uri)
-                                setSurface(Surface(st))
-                                val vol = if (isMuted) 0f else 1f
-                                setVolume(vol, vol)
-                                isLooping = true
-                                setOnSeekCompleteListener { tv.invalidate() }
-                                setOnPreparedListener { ready ->
-                                    mediaVideoSize = ready.videoWidth to ready.videoHeight
-                                    applyTransformMatrix(tv, ready.videoWidth, ready.videoHeight, curFit, curZoom, curPanX, curPanY)
-                                    seekCompat(ready, startMs)
-                                    if (effectivePlaying) ready.start()
+                            releaseActivePlayer()
+                            playbackError = null
+                            val surface = Surface(st)
+                            previewSurface = surface
+                            var createdPlayer: MediaPlayer? = null
+                            try {
+                                val mp = MediaPlayer().apply {
+                                    createdPlayer = this
+                                    setAudioAttributes(
+                                        AudioAttributes.Builder()
+                                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                                            .build()
+                                    )
+                                    setDataSource(ctx, uri)
+                                    setSurface(surface)
+                                    isLooping = true
+                                    setOnSeekCompleteListener { tv.invalidate() }
+                                    setOnErrorListener { failedMp, what, _ ->
+                                        if (player === failedMp) {
+                                            player = null
+                                        }
+                                        val msg = "Unable to preview video (code $what)"
+                                        playbackError = msg
+                                        curOnError(msg)
+                                        runCatching { failedMp.setSurface(null) }
+                                        runCatching { failedMp.release() }
+                                        true
+                                    }
+                                    setOnPreparedListener { ready ->
+                                        if (player !== ready) {
+                                            runCatching { ready.setSurface(null) }
+                                            runCatching { ready.release() }
+                                            return@setOnPreparedListener
+                                        }
+                                        mediaVideoSize = ready.videoWidth to ready.videoHeight
+                                        applyTransformMatrix(tv, ready.videoWidth, ready.videoHeight, curFit, curZoom, curPanX, curPanY)
+                                        val initialPos = if (!curPlaying && curSeekPreviewMs != null) curSeekPreviewMs!! else curStartMs
+                                        seekCompat(ready, initialPos)
+                                        val vol = if (curMuted) 0f else 1f
+                                        runCatching { ready.setVolume(vol, vol) }
+                                        if (curPlaying) ready.start()
+                                    }
+                                    prepareAsync()
                                 }
-                                prepareAsync()
+                                player = mp
+                            } catch (t: Throwable) {
+                                runCatching { createdPlayer?.setSurface(null) }
+                                runCatching { createdPlayer?.release() }
+                                player = null
+                                runCatching { surface.release() }
+                                previewSurface = null
+                                val msg = "Unable to open video: ${t.message ?: "unsupported format"}"
+                                playbackError = msg
+                                curOnError(msg)
                             }
-                            player = mp
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
@@ -720,7 +769,10 @@ internal fun VideoViewportSurface(
                             applyTransformMatrix(tv, vw, vh, curFit, curZoom, curPanX, curPanY)
                         }
 
-                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            releaseActivePlayer()
+                            return true
+                        }
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                     }
                 }
@@ -735,7 +787,22 @@ internal fun VideoViewportSurface(
             circleOnly = circleOnly,
             modifier = Modifier.fillMaxSize()
         )
-        if (showPlayButton) {
+        if (playbackError != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = playbackError!!,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NullPalette.Destructive
+                )
+            }
+        }
+        if (showPlayButton && playbackError == null) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -862,7 +929,7 @@ private fun VideoTrimTimeline(
 
 @Composable
 internal fun SlideThumbStrip(
-    bitmaps: List<Bitmap>,
+    bitmaps: List<Bitmap?>,
     framings: List<SlideFraming>,
     selectedIndex: Int,
     onSelectSlide: (Int) -> Unit,
@@ -887,7 +954,7 @@ internal fun SlideThumbStrip(
                 modifier = Modifier.size(54.dp)
             ) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    if (!bmp.isRecycled) {
+                    if (bmp != null && !bmp.isRecycled) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val vr = ViewportMath.computeDestRect(
                                 srcWidth = bmp.width.toFloat(),

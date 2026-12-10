@@ -1,11 +1,16 @@
 package org.nullbadge.app.media
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.nullbadge.app.data.ClipIndexStore
+import org.nullbadge.app.data.SavedClip
 import org.nullbadge.app.ui.screens.computeTrimScrubTargetMs
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 
 class AviMuxerTest {
 
@@ -283,5 +288,168 @@ class AviMuxerTest {
         assertEquals(actual.size, est.estimatedBytes)
         assertEquals(2, est.frameCount)
         assertTrue(!String(actual, Charsets.US_ASCII).contains("01wb"))
+    }
+
+    @Test
+    fun idx1EntriesMatchMoviOffsetsAndUnpaddedSizesForOddFramesAndAudio() {
+        val oddJpeg1 = ByteArray(11) { 0x55 }
+        val evenJpeg2 = ByteArray(14) { 0x66 }
+        val pcm = ByteArray(640) { 0x22 }
+        val avi = AviMuxer.muxMjpegAvi(
+            jpegFrames = listOf(oddJpeg1, evenJpeg2),
+            width = 368,
+            height = 368,
+            fps = 12,
+            includeSilentAudio = true,
+            pcmAudio16kMonoLe = pcm
+        )
+
+        val buf = ByteBuffer.wrap(avi).order(ByteOrder.LITTLE_ENDIAN)
+        fun fourCc(offset: Int): String = String(avi, offset, 4, Charsets.US_ASCII)
+
+        var pos = 12
+        var moviListDataStart = -1
+        var moviChunksEnd = -1
+        var idx1DataStart = -1
+        var idx1Size = -1
+        while (pos + 8 <= avi.size) {
+            val id = fourCc(pos)
+            val size = buf.getInt(pos + 4)
+            if (id == "LIST") {
+                val listType = fourCc(pos + 8)
+                if (listType == "movi") {
+                    moviListDataStart = pos + 8 // 'movi' FourCC offset
+                    moviChunksEnd = pos + 8 + size
+                }
+            } else if (id == "idx1") {
+                idx1DataStart = pos + 8
+                idx1Size = size
+            }
+            pos += 8 + size + (size and 1)
+        }
+        assertTrue(moviListDataStart > 0)
+        assertTrue(idx1DataStart > moviChunksEnd)
+
+        val observedMovi = mutableListOf<Triple<String, Int, Int>>()
+        var m = moviListDataStart + 4
+        while (m + 8 <= moviChunksEnd) {
+            val id = fourCc(m)
+            val size = buf.getInt(m + 4)
+            val relOffset = m - moviListDataStart
+            observedMovi += Triple(id, relOffset, size)
+            m += 8 + size + (size and 1)
+        }
+
+        assertEquals(observedMovi.size * 16, idx1Size)
+        for (i in observedMovi.indices) {
+            val base = idx1DataStart + i * 16
+            assertEquals(observedMovi[i].first, fourCc(base))
+            assertEquals(observedMovi[i].second, buf.getInt(base + 8))
+            assertEquals(observedMovi[i].third, buf.getInt(base + 12))
+        }
+        val videoChunks = observedMovi.filter { it.first == "00dc" }
+        val audioChunks = observedMovi.filter { it.first == "01wb" }
+        assertEquals(2, videoChunks.size)
+        assertEquals(2, audioChunks.size)
+        assertEquals(11, videoChunks[0].third)
+        assertEquals(14, videoChunks[1].third)
+    }
+
+    @Test
+    fun sizeEstimatorMatchesActualMuxedSizeWithOddJpegsAndReducedTimeline() {
+        val oddJpeg = ByteArray(8501) { it.toByte() }
+        val timeline = computeVideoEncodeTimeline(durationMs = 60_000L, requestedFps = 24, maxFrames = 720)
+        assertEquals(12, timeline.outputFps)
+        assertTrue(timeline.frameCount <= 720)
+        assertTrue(timeline.encodedDurationMs in 59_000..61_000)
+
+        val frames = List(36) { oddJpeg }
+        val actualWithAudio = AviMuxer.muxMjpegAvi(
+            jpegFrames = frames,
+            width = 368,
+            height = 368,
+            fps = 12,
+            includeSilentAudio = true
+        )
+        val estWithAudio = AviSizeEstimator.estimate(
+            durationMs = 3000L,
+            fps = 12,
+            avgJpegBytes = oddJpeg.size,
+            includeSilentAudio = true,
+            isSampled = true
+        )
+        assertEquals(actualWithAudio.size, estWithAudio.estimatedBytes)
+
+        val actualVideoOnly = AviMuxer.muxMjpegAvi(
+            jpegFrames = frames,
+            width = 368,
+            height = 368,
+            fps = 12,
+            includeSilentAudio = false
+        )
+        val estVideoOnly = AviSizeEstimator.estimate(
+            durationMs = 3000L,
+            fps = 12,
+            avgJpegBytes = oddJpeg.size,
+            includeSilentAudio = false,
+            isSampled = true
+        )
+        assertEquals(actualVideoOnly.size, estVideoOnly.estimatedBytes)
+    }
+
+    @Test
+    fun gifLzwValidationAndMarqueeTimelineRespectBounds() {
+        assertFalse(GifDecoder.validateLzwParameters(1, 368, 368))
+        assertFalse(GifDecoder.validateLzwParameters(9, 368, 368))
+        assertFalse(GifDecoder.validateLzwParameters(8, 0, 368))
+        assertFalse(GifDecoder.validateLzwParameters(8, 4000, 4000))
+        assertTrue(GifDecoder.validateLzwParameters(8, 368, 368))
+
+        val marquee = computeMarqueeTimeline(500f, 368, 16f, 12, staticCentered = false)
+        assertTrue(marquee.totalFrames in 8..96)
+        assertTrue(marquee.cycleDurationMs >= 300)
+    }
+
+    @Test
+    fun clipIndexStoreFallsBackToBackupAndThrowsOnDoubleCorruption() {
+        val dir = Files.createTempDirectory("nullbadge-index-test").toFile()
+        try {
+            val avi1 = File(dir, "clip1.avi").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            val avi2 = File(dir, "clip2.avi").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+            val clip1 = SavedClip("1", "c1", "c1.avi", "Video", avi1.absolutePath, "", 3, 12, 2, 166, 100L)
+            val clip2 = SavedClip("2", "c2", "c2.avi", "Video", avi2.absolutePath, "", 3, 12, 2, 166, 200L)
+
+            val serialize = { items: List<SavedClip> ->
+                items.joinToString("\n") { "${it.id}|${it.title}|${it.remoteName}|${it.aviPath}|${it.sizeBytes}" }
+            }
+            val parse = { raw: String ->
+                if (raw.startsWith("CORRUPT")) error("Corrupted JSON")
+                if (raw.isBlank()) emptyList() else raw.lines().map { line ->
+                    val p = line.split('|')
+                    SavedClip(p[0], p[1], p[2], "Video", p[3], "", p[4].toInt(), 12, 2, 166, 100L)
+                }
+            }
+
+            val store = ClipIndexStore(dir, serializeFn = serialize, parseFn = parse)
+            store.writeUnlocked(listOf(clip1))
+            store.writeUnlocked(listOf(clip2, clip1))
+            assertEquals(listOf("2", "1"), store.readUnlocked().map { it.id })
+
+            // Corrupt primary index -> must recover prior valid .bak
+            File(dir, "index.json").writeText("CORRUPT_PRIMARY")
+            assertEquals(listOf("1"), store.readUnlocked().map { it.id })
+
+            // Corrupt backup too -> must fail loudly rather than return empty list
+            File(dir, "index.json.bak").writeText("CORRUPT_BACKUP")
+            var threw = false
+            try {
+                store.readUnlocked()
+            } catch (_: IllegalStateException) {
+                threw = true
+            }
+            assertTrue(threw)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

@@ -339,24 +339,40 @@ private fun Camera2QrPreview(
 ) {
     val cameraHolder = remember {
         object {
+            val lock = Any()
+            var sessionId: Long = 0L
             var camera: CameraDevice? = null
             var session: CameraCaptureSession? = null
             var reader: ImageReader? = null
+            var previewSurface: Surface? = null
             var cameraThread: HandlerThread? = null
             val decodeExecutor = Executors.newSingleThreadExecutor()
             val isDecoding = AtomicBoolean(false)
             val isDisposed = AtomicBoolean(false)
             var yBuffer: ByteArray = ByteArray(0)
+
+            fun closeResourcesLocked() {
+                sessionId++
+                runCatching { session?.close() }
+                session = null
+                runCatching { camera?.close() }
+                camera = null
+                runCatching { reader?.close() }
+                reader = null
+                runCatching { previewSurface?.release() }
+                previewSurface = null
+                runCatching { cameraThread?.quitSafely() }
+                cameraThread = null
+            }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            cameraHolder.isDisposed.set(true)
-            runCatching { cameraHolder.session?.close() }
-            runCatching { cameraHolder.camera?.close() }
-            runCatching { cameraHolder.reader?.close() }
-            runCatching { cameraHolder.cameraThread?.quitSafely() }
+            synchronized(cameraHolder.lock) {
+                cameraHolder.isDisposed.set(true)
+                cameraHolder.closeResourcesLocked()
+            }
             runCatching { cameraHolder.decodeExecutor.shutdownNow() }
         }
     }
@@ -397,10 +413,10 @@ private fun Camera2QrPreview(
                 private var sensorOrientation = 90
 
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                    val thread = HandlerThread("NullBadgeCamera").apply { start() }
-                    cameraHolder.cameraThread = thread
-                    val cameraHandler = Handler(thread.looper)
-
+                    val mySessionId: Long
+                    val cameraHandler: Handler
+                    val previewSurface: Surface
+                    val reader: ImageReader
                     val mgr = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
                     val camId = mgr.cameraIdList.firstOrNull { id ->
                         mgr.getCameraCharacteristics(id)
@@ -439,91 +455,128 @@ private fun Camera2QrPreview(
 
                     st.setDefaultBufferSize(previewSize.width, previewSize.height)
                     configureCenterCropTransform(textureView, w, h, previewSize)
-                    val previewSurface = Surface(st)
 
-                    // maxImages=4 + immediate close keeps Camera2 preview pipeline running at full FPS
-                    val reader = ImageReader.newInstance(
-                        analysisSize.width,
-                        analysisSize.height,
-                        ImageFormat.YUV_420_888,
-                        4
-                    ).apply {
-                        setOnImageAvailableListener({ ir ->
-                            val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
-                            try {
-                                if (cameraHolder.isDisposed.get() || !cameraHolder.isDecoding.compareAndSet(false, true)) {
-                                    return@setOnImageAvailableListener
-                                }
-                                val plane = img.planes[0]
-                                val buf = plane.buffer
-                                val stride = plane.rowStride
-                                val imgW = img.width
-                                val imgH = img.height
-                                val needed = buf.remaining()
-                                if (cameraHolder.yBuffer.size < needed) {
-                                    cameraHolder.yBuffer = ByteArray(needed)
-                                }
-                                buf.get(cameraHolder.yBuffer, 0, needed)
-                                val frameCopy = cameraHolder.yBuffer.copyOf(needed)
+                    synchronized(cameraHolder.lock) {
+                        if (cameraHolder.isDisposed.get()) return
+                        cameraHolder.closeResourcesLocked()
+                        mySessionId = ++cameraHolder.sessionId
+                        val thread = HandlerThread("NullBadgeCamera").apply { start() }
+                        cameraHolder.cameraThread = thread
+                        cameraHandler = Handler(thread.looper)
+                        previewSurface = Surface(st)
+                        cameraHolder.previewSurface = previewSurface
 
-                                cameraHolder.decodeExecutor.execute {
+                        // maxImages=4 + immediate close keeps Camera2 preview pipeline running at full FPS
+                        reader = ImageReader.newInstance(
+                            analysisSize.width,
+                            analysisSize.height,
+                            ImageFormat.YUV_420_888,
+                            4
+                        ).apply {
+                            setOnImageAvailableListener({ ir ->
+                                val img = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                                try {
+                                    if (cameraHolder.isDisposed.get() ||
+                                        cameraHolder.sessionId != mySessionId ||
+                                        !cameraHolder.isDecoding.compareAndSet(false, true)
+                                    ) {
+                                        return@setOnImageAvailableListener
+                                    }
+                                    val plane = img.planes[0]
+                                    val buf = plane.buffer
+                                    val stride = plane.rowStride
+                                    val imgW = img.width
+                                    val imgH = img.height
+                                    val needed = buf.remaining()
+                                    if (cameraHolder.yBuffer.size < needed) {
+                                        cameraHolder.yBuffer = ByteArray(needed)
+                                    }
+                                    buf.get(cameraHolder.yBuffer, 0, needed)
+                                    val frameCopy = cameraHolder.yBuffer.copyOf(needed)
+
                                     try {
-                                        decodeAndTrack(
-                                            yuv = frameCopy,
-                                            stride = stride,
-                                            imgW = imgW,
-                                            imgH = imgH,
-                                            sensorOrientation = sensorOrientation,
-                                            viewSizeProvider = viewSizeProvider,
-                                            qrReader = qrReader,
-                                            decodeHints = decodeHints,
-                                            onCornersTracked = onCornersTracked,
-                                            onRawDecoded = onRawDecoded
-                                        )
-                                    } finally {
+                                        cameraHolder.decodeExecutor.execute {
+                                            try {
+                                                if (!cameraHolder.isDisposed.get()) {
+                                                    decodeAndTrack(
+                                                        yuv = frameCopy,
+                                                        stride = stride,
+                                                        imgW = imgW,
+                                                        imgH = imgH,
+                                                        sensorOrientation = sensorOrientation,
+                                                        viewSizeProvider = viewSizeProvider,
+                                                        qrReader = qrReader,
+                                                        decodeHints = decodeHints,
+                                                        onCornersTracked = onCornersTracked,
+                                                        onRawDecoded = onRawDecoded
+                                                    )
+                                                }
+                                            } finally {
+                                                cameraHolder.isDecoding.set(false)
+                                            }
+                                        }
+                                    } catch (_: Throwable) {
                                         cameraHolder.isDecoding.set(false)
                                     }
+                                } finally {
+                                    runCatching { img.close() }
                                 }
-                            } finally {
-                                img.close()
-                            }
-                        }, cameraHandler)
+                            }, cameraHandler)
+                        }
+                        cameraHolder.reader = reader
                     }
-                    cameraHolder.reader = reader
 
                     runCatching {
                         mgr.openCamera(camId, object : CameraDevice.StateCallback() {
                             override fun onOpened(cam: CameraDevice) {
-                                cameraHolder.camera = cam
+                                synchronized(cameraHolder.lock) {
+                                    if (cameraHolder.isDisposed.get() || cameraHolder.sessionId != mySessionId) {
+                                        runCatching { cam.close() }
+                                        return
+                                    }
+                                    cameraHolder.camera = cam
+                                }
                                 val targets = listOf(previewSurface, reader.surface)
-                                @Suppress("DEPRECATION")
-                                cam.createCaptureSession(
-                                    targets,
-                                    object : CameraCaptureSession.StateCallback() {
-                                        override fun onConfigured(session: CameraCaptureSession) {
-                                            cameraHolder.session = session
-                                            val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                                addTarget(previewSurface)
-                                                addTarget(reader.surface)
-                                                set(
-                                                    CaptureRequest.CONTROL_AF_MODE,
-                                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                                                )
-                                                if (bestFpsRange != null) {
-                                                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestFpsRange)
+                                runCatching {
+                                    @Suppress("DEPRECATION")
+                                    cam.createCaptureSession(
+                                        targets,
+                                        object : CameraCaptureSession.StateCallback() {
+                                            override fun onConfigured(session: CameraCaptureSession) {
+                                                synchronized(cameraHolder.lock) {
+                                                    if (cameraHolder.isDisposed.get() || cameraHolder.sessionId != mySessionId) {
+                                                        runCatching { session.close() }
+                                                        return
+                                                    }
+                                                    cameraHolder.session = session
+                                                }
+                                                runCatching {
+                                                    val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                                        addTarget(previewSurface)
+                                                        addTarget(reader.surface)
+                                                        set(
+                                                            CaptureRequest.CONTROL_AF_MODE,
+                                                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                                        )
+                                                        if (bestFpsRange != null) {
+                                                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestFpsRange)
+                                                        }
+                                                    }
+                                                    session.setRepeatingRequest(req.build(), null, cameraHandler)
                                                 }
                                             }
-                                            session.setRepeatingRequest(req.build(), null, cameraHandler)
-                                        }
 
-                                        override fun onConfigureFailed(session: CameraCaptureSession) = Unit
-                                    },
-                                    cameraHandler
-                                )
+                                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                                runCatching { session.close() }
+                                            }
+                                        },
+                                        cameraHandler
+                                    )
+                                }
                             }
 
-                            override fun onDisconnected(cam: CameraDevice) { cam.close() }
-                            override fun onError(cam: CameraDevice, error: Int) { cam.close() }
+                            override fun onDisconnected(cam: CameraDevice) { runCatching { cam.close() } }
+                            override fun onError(cam: CameraDevice, error: Int) { runCatching { cam.close() } }
                         }, cameraHandler)
                     }
                 }
@@ -532,7 +585,13 @@ private fun Camera2QrPreview(
                     configureCenterCropTransform(textureView, w, h, previewSize)
                 }
 
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    synchronized(cameraHolder.lock) {
+                        cameraHolder.closeResourcesLocked()
+                    }
+                    return true
+                }
+
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
             }
             textureView

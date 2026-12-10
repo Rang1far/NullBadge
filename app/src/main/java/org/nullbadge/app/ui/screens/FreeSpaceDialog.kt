@@ -268,10 +268,12 @@ fun FreeBadgeSpaceDialog(
                                 isDeleting = true
                                 statusNotice = null
                                 onDeleteFiles(selectedFiles).onSuccess { updated ->
-                                    val newFreeKb = updated.hardwareInfo?.freeMemKb ?: freeMemKb
+                                    val newFreeKb = updated.hardwareInfo?.freeMemKb
                                     selectedClusters = emptySet()
                                     isDeleting = false
-                                    if (newFreeKb >= neededKb) {
+                                    if (newFreeKb == null) {
+                                        statusNotice = "Deleted files, but could not read free space from badge. Tap Refresh or try again."
+                                    } else if (newFreeKb >= neededKb) {
                                         onProceedToUpload()
                                     } else {
                                         val left = updated.bagFiles

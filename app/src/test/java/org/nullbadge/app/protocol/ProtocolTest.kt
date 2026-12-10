@@ -2,7 +2,9 @@ package org.nullbadge.app.protocol
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -245,5 +247,42 @@ class ProtocolTest {
         assertTrue(org.nullbadge.app.ble.isRawRcspAuthPacket(chal))
         assertTrue(org.nullbadge.app.ble.isRawRcspAuthPacket(reply))
         assertTrue(org.nullbadge.app.ble.isRawRcspAuthPacket(pass))
+    }
+
+    @Test
+    fun legacyAndRcspParsersRejectCorruptChecksumsTrailingJunkAndTruncatedData() {
+        val validC7 = RcspAuth.hexToBytes("9EC800C70D000168016801700170013C030000")
+        assertNotNull(Legacy9eCodec.parse(validC7))
+
+        val badChecksum = validC7.copyOf().apply { this[1] = (this[1].toInt() xor 0xFF).toByte() }
+        assertNull(Legacy9eCodec.parse(badChecksum))
+
+        val trailingByte = validC7 + byteArrayOf(0x00)
+        assertNull(Legacy9eCodec.parse(trailingByte))
+
+        val dcAck = Legacy9eCodec.parse(RcspAuth.hexToBytes("9EEE11FF0200DC00"))
+        assertNotNull(dcAck)
+        assertEquals(2, dcAck!!.serial)
+
+        // Valid RCSP packet parses cleanly; trailing garbage or truncated OP_DATA returns null
+        val delPkt = RcspCodec.packCmd(RcspCodec.OP_DEL_DEV_FILE, 0x32, RcspCodec.buildDeleteFilePayload(313))
+        assertNotNull(RcspCodec.parsePacket(delPkt))
+        assertNull(RcspCodec.parsePacket(delPkt + byteArrayOf(0x00)))
+
+        // Truncated OP_DATA (paramLen = 1: only sn, missing xmOp)
+        val truncatedData = byteArrayOf(
+            0xFE.toByte(), 0xDC.toByte(), 0xBA.toByte(),
+            0x80.toByte(), RcspCodec.OP_DATA.toByte(), 0x00, 0x01, 0x05, 0xEF.toByte()
+        )
+        assertNull(RcspCodec.parsePacket(truncatedData))
+    }
+
+    @Test
+    fun manualMacValidatorAcceptsStrictHexColonFormatOnly() {
+        assertTrue(org.nullbadge.app.ui.screens.isValidMacAddress("AA:BB:CC:DD:EE:FF"))
+        assertTrue(org.nullbadge.app.ui.screens.isValidMacAddress(" 48:85:00:01:bb:47 "))
+        assertFalse(org.nullbadge.app.ui.screens.isValidMacAddress("12345678901234567"))
+        assertFalse(org.nullbadge.app.ui.screens.isValidMacAddress("ZZ:BB:CC:DD:EE:FF"))
+        assertFalse(org.nullbadge.app.ui.screens.isValidMacAddress("AA:BB:CC:DD:EE"))
     }
 }

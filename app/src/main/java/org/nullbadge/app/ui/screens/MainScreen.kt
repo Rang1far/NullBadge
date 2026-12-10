@@ -3,6 +3,7 @@ package org.nullbadge.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -77,6 +79,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -89,6 +92,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.nullbadge.app.ble.ConnectionPhase
 import org.nullbadge.app.ble.UnsupportedBadgeInfo
 import org.nullbadge.app.ble.UploadProgress
@@ -128,6 +133,7 @@ fun NullBadgeApp(
     val creatorMode by viewModel.creatorMode.collectAsState()
     val encodeFraction by viewModel.encodeFraction.collectAsState()
     val bannerMessage by viewModel.bannerMessage.collectAsState()
+    val pendingFreeSpaceClip by viewModel.pendingFreeSpaceClip.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val appContext = LocalContext.current
@@ -252,28 +258,27 @@ fun NullBadgeApp(
                             EmptyStudioCard(onCreateText = viewModel::openTextCreator)
                         }
                     } else {
-                        item {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                savedClips.forEachIndexed { idx, clip ->
-                                    SavedClipCard(
-                                        clip = clip,
-                                        index = idx,
-                                        total = savedClips.size,
-                                        freeMemKb = freeMemKb,
-                                        canUpload = isConnected && uploadProgress == null,
-                                        onUpload = {
-                                            val needKb = AviSizeEstimator.roundUpToFlashClusterKb(clip.sizeBytes)
-                                            if (freeMemKb != null && needKb > freeMemKb) {
-                                                overBudgetClip = clip
-                                            } else {
-                                                viewModel.uploadClip(clip)
-                                            }
-                                        },
-                                        onRename = { pendingRenameClip = clip },
-                                        onDelete = { viewModel.deleteLocalClip(clip) }
-                                    )
-                                }
-                            }
+                        itemsIndexed(
+                            items = savedClips,
+                            key = { _, clip -> clip.id }
+                        ) { idx, clip ->
+                            SavedClipCard(
+                                clip = clip,
+                                index = idx,
+                                total = savedClips.size,
+                                freeMemKb = freeMemKb,
+                                canUpload = isConnected && uploadProgress == null,
+                                onUpload = {
+                                    val needKb = AviSizeEstimator.roundUpToFlashClusterKb(clip.sizeBytes)
+                                    if (freeMemKb != null && needKb > freeMemKb) {
+                                        overBudgetClip = clip
+                                    } else {
+                                        viewModel.uploadClip(clip)
+                                    }
+                                },
+                                onRename = { pendingRenameClip = clip },
+                                onDelete = { viewModel.deleteLocalClip(clip) }
+                            )
                         }
                     }
                 } else {
@@ -427,8 +432,12 @@ fun NullBadgeApp(
             isScanning = isScanning,
             devices = scannedDevices,
             initialMac = rememberedBadge?.address.orEmpty(),
-            onRescan = viewModel::startScan,
-            onConnect = viewModel::connectTo,
+            onRescan = {
+                onEnsureBlePermissions { viewModel.startScan() }
+            },
+            onConnect = { addr, name ->
+                onEnsureBlePermissions { viewModel.connectTo(addr, name) }
+            },
             onQrScanned = { raw ->
                 onEnsureBlePermissions { viewModel.connectFromQr(raw) }
             },
@@ -547,7 +556,8 @@ fun NullBadgeApp(
         )
     }
 
-    overBudgetClip?.let { clip ->
+    val activeFreeSpaceClip = overBudgetClip ?: pendingFreeSpaceClip
+    activeFreeSpaceClip?.let { clip ->
         val needKb = AviSizeEstimator.roundUpToFlashClusterKb(clip.sizeBytes)
         FreeBadgeSpaceDialog(
             neededKb = needKb,
@@ -558,9 +568,13 @@ fun NullBadgeApp(
             onProceedToUpload = {
                 val target = clip
                 overBudgetClip = null
+                viewModel.dismissPendingFreeSpace()
                 viewModel.uploadClip(target)
             },
-            onDismiss = { overBudgetClip = null }
+            onDismiss = {
+                overBudgetClip = null
+                viewModel.dismissPendingFreeSpace()
+            }
         )
     }
 }
@@ -1229,7 +1243,11 @@ private fun SavedClipCard(
 ) {
     val top = if (index == 0) 24.dp else 8.dp
     val bottom = if (index == total - 1) 24.dp else 8.dp
-    val thumbBitmap = remember(clip.thumbPath) { BitmapFactory.decodeFile(clip.thumbPath) }
+    val thumbBitmap by produceState<Bitmap?>(initialValue = null, key1 = clip.thumbPath) {
+        value = withContext(Dispatchers.IO) {
+            BitmapFactory.decodeFile(clip.thumbPath)
+        }
+    }
     val needKb = AviSizeEstimator.roundUpToFlashClusterKb(clip.sizeBytes)
     val overBudget = freeMemKb != null && needKb > freeMemKb
 
@@ -1250,9 +1268,10 @@ private fun SavedClipCard(
                 border = BorderStroke(1.dp, NullPalette.Surface4),
                 modifier = Modifier.size(58.dp)
             ) {
-                if (thumbBitmap != null) {
+                val thumb = thumbBitmap
+                if (thumb != null) {
                     Image(
-                        bitmap = thumbBitmap.asImageBitmap(),
+                        bitmap = thumb.asImageBitmap(),
                         contentDescription = clip.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
