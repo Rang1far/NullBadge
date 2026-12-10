@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/Rang1far/NullBadge/releases">
-    <img src="https://img.shields.io/github/v/release/Rang1far/NullBadge?include_prereleases&style=for-the-badge&label=Download&color=111111&logo=android&logoColor=white" alt="Download Latest Release" />
+    <img src="https://img.shields.io/github/v/release/Rang1far/NullBadge?style=for-the-badge&label=Download&color=111111&logo=android&logoColor=white" alt="Download Latest Release" />
   </a>
 </p>
 
