@@ -4,8 +4,8 @@
 </h1>
 
 <p align="center">
-  An open Android app for customizing Bluetooth smart badges.<br>
-  Turn your videos, GIFs, photos, slideshows, and scrolling text into ready-to-play loops and send them straight to your badge.
+  An open-source Android controller for Bluetooth smart badges and alternative to the stock <strong>"ZRun"</strong> app.<br>
+  Built and tested on <strong>E87 / CyberBadge</strong> (JieLi RCSP) - turn videos, GIFs, photos, slideshows, and scrolling text into badge-ready loops.
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@
 ## Supported Hardware & Communication
 
 - **Tested Badges**
-  - **E87** circular smart badge (`368×368` MJPEG display, JieLi `AC697`-class Bluetooth chip, ZRun-compatible firmware).
+  - **E87 / CyberBadge (Cyber Badge)** (`368×368` MJPEG display, JieLi `AC697`-class Bluetooth chip, ZRun-compatible firmware).
 - **Supported Communication**
   - **JieLi RCSP (`0000ae00-0000-1000-8000-00805f9b34fb`):** BLE authentication handshake, `BAG/` file browsing and deletion, and chunked file transfer.
   - **Badge Control Channel (`c2e6fd00-e966-1000-8000-bef9c223df6a`):** `0x9E`-framed hardware telemetry (screen size, free storage KB), battery reporting, and badge upload mode switching.
