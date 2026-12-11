@@ -4,7 +4,7 @@
 </h1>
 
 <p align="center">
-  An open-source Android controller for Bluetooth smart badges and alternative to the stock <strong>"ZRun"</strong> app.<br>
+  An open-source Android controller for Bluetooth smart badges and alternative to the stock "ZRun" app.<br>
   Built and tested on <strong>E87 / CyberBadge</strong> (JieLi RCSP) - turn videos, GIFs, photos, slideshows, and scrolling text into badge-ready loops.
 </p>
 
@@ -14,25 +14,35 @@
   </a>
 </p>
 
+<div align="center">
+  <table>
+    <tr>
+      <td align="center"><img src="assets/showcase/encode_video.png" width="185" alt="File Creation Studio" /><br><sub><strong>File Creation Studio</strong></sub></td>
+      <td align="center"><img src="assets/showcase/demo_upload.gif" width="185" alt="Main Screen and Live Upload" /><br><sub><strong>Main Screen and Live Upload</strong></sub></td>
+      <td align="center"><img src="assets/showcase/storage.png" width="185" alt="On-Badge Storage" /><br><sub><strong>On-Badge Storage</strong></sub></td>
+    </tr>
+  </table>
+</div>
+
 ## Features
 
 - **Badge Storage & Live Status**
-  - **Browse On-Badge Files:** See every clip currently stored on your badge, with its name.
-  - **Delete Directly From Badge Memory:** Remove old files straight from badge storage to free up space.
-  - **Live Hardware Readouts:** Check remaining free memory (in KB), badge screen resolution, stored clip count, and live **battery percentage**.
+  - **Browse On-Badge Files:** See every clip currently stored on your badge (`BAG/`), with its name and cluster slot.
+  - **Delete Directly From Badge Memory:** Remove old files straight from badge storage to free up space, with automatic storage refresh.
+  - **Live Hardware Readouts:** Check remaining free memory (in KB), badge screen resolution (`368×368`), stored clip count, and live **battery percentage**.
 - **Built-In Media Studio**
-  - **Videos & GIFs:** Trim start/end points with live preview, adjust frame rate (`8–24 fps`) and JPEG quality (`Low / Med / High`), toggle OLED contrast boost, and keep or strip video audio.
-  - **Pictures & Slideshows:** Encode still images, or turn up to 12 photos into a slideshow with **individual crop/framing per slide** and adjustable display duration (`0.5s–5.0s` per photo).
-  - **Marquee & Static Text:** Create scrolling banners or centered static text with custom font size, scroll speed, and light/dark themes.
+  - **Videos & GIFs:** Trim start/end points with live frame scrubbing, adjust frame rate (`8–24 fps`) and JPEG quality (`Low / Med / High`), toggle OLED contrast boost, and keep or strip audio.
+  - **Pictures & Slideshows:** Encode still images efficiently, or turn up to 12 photos into a slideshow with **individual crop/framing per slide** and adjustable display duration (`0.5s–5.0s` per photo).
+  - **Marquee & Static Text:** Create scrolling banners or centered static text with custom font size, scroll speed, and dark or light themes.
 - **Dedicated Framing Studio & Exact Preview**
   - **Crop & Fit Modes:** Pinch to zoom and drag in a full-screen round badge editor using **Crop (Lock)** (keeps edges filled) or **Fit (Free)** (zoom out and pan anywhere over black), with a quick **Center** reset.
   - **Size Prediction & Rendered Preview:** See an estimate of how many KB the clip will take in badge memory before encoding, and watch/listen to an exact rendered preview on your phone before uploading.
 - **Flexible Pairing & Diagnostics**
-  - **Quick Reconnect & Auto-Retry:** Remembers your last connected badge for one-tap pairing, automatically retries flaky BLE connections, and shows helpful diagnostics if a device isn't compatible.
+  - **Quick Reconnect & Auto-Retry:** Connect via nearby BLE scan, camera QR scanner, or direct MAC address; remembers your last badge for one-tap pairing, automatically retries flaky BLE links, and shows diagnostics if a device isn't compatible.
 - **Smart Transfers & Local Clip Library**
-  - **Safe Upload & Mid-Transfer Cancel:** Track live progress during Bluetooth transfer and cancel safely mid-upload if needed.
-  - **Automatic Low-Space Cleanup:** If a clip won't fit in remaining badge memory, a built-in cleanup prompt lets you pick old badge files to delete and upload immediately once enough space is freed.
-  - **Offline Clip Library & Defaults:** Save encoded clips locally with circular previews, rename target `.avi` filenames, delete clips, and customize your default encoding settings.
+  - **Safe Upload & Mid-Transfer Cancel:** Track real-time progress during Bluetooth transfer and cancel safely mid-upload if needed.
+  - **Automatic Low-Space Cleanup:** If a clip won't fit in remaining badge memory, a cleanup prompt lets you pick old badge files to delete and upload immediately once enough space is freed.
+  - **Offline Clip Library & Defaults:** Save encoded clips locally with circular previews, rename target `.avi` filenames, delete clips, and customize your default encoding presets.
 
 ## Supported Hardware & Communication
 
